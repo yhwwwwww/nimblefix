@@ -72,24 +72,7 @@ template <class Unsigned>
     return Status{ErrorCode::invalid_value, static_cast<int>(field.tag)};
 }
 
-[[nodiscard]] const detail::RepeatingGroupView* find_group(
-    const detail::MessageView& message, std::uint32_t count_tag) noexcept {
-    if (message.groups == nullptr) return nullptr;
-    for (std::size_t i = 0; i < message.group_count; ++i)
-        if (message.groups[i].count_tag == count_tag) return &message.groups[i];
-    return nullptr;
-}
-
-[[nodiscard]] std::size_t group_tag_count(const detail::MessageView& message,
-    std::uint32_t count_tag) noexcept {
-    if (message.groups == nullptr) return 0;
-    std::size_t count = 0;
-    for (std::size_t i = 0; i < message.group_count; ++i)
-        if (message.groups[i].count_tag == count_tag) ++count;
-    return count;
-}
-
-[[nodiscard]] Status group_count_value(const detail::MessageView& message,
+[[nodiscard]] Status unsigned_field_value(const detail::MessageView& message,
     const detail::PlanField& field, std::uint64_t& value) noexcept {
     if (field.slot_index >= message.field_count || message.slots == nullptr)
         return Status{ErrorCode::invalid_value, static_cast<int>(field.tag)};
@@ -119,8 +102,7 @@ template <class Unsigned>
     return message.slots[detail::physical_slot_index(message, field.slot_index)].size;
 }
 
-[[nodiscard]] Status validate_message_impl(const detail::MessageView& message, std::size_t depth) noexcept {
-    if (depth > 64) return Status{ErrorCode::invalid_value};
+[[nodiscard]] Status validate_message(const detail::MessageView& message) noexcept {
     if (!message.status.ok()) return message.status;
     if (!message.presence_validated) {
         if (const auto schema_status = detail::validate_schema_presence(message); !schema_status.ok())
@@ -132,7 +114,6 @@ template <class Unsigned>
         return Status{ErrorCode::invalid_value};
     }
     if (message.value_byte_count != 0 && message.value_bytes == nullptr) return Status{ErrorCode::invalid_value};
-    if (message.group_count != 0 && message.groups == nullptr) return Status{ErrorCode::invalid_value};
 
     for (std::size_t i = 0; i < message.field_count; ++i) {
         const auto& field = message.plan[i];
@@ -174,7 +155,7 @@ template <class Unsigned>
             const auto* length_field = find_plan_field(message, field.pair_tag);
             if (length_field != nullptr && detail::is_present(message, length_field->slot_index)) {
                 std::uint64_t length{};
-                if (const auto status = group_count_value(message, *length_field, length); !status.ok())
+                if (const auto status = unsigned_field_value(message, *length_field, length); !status.ok())
                     return Status{ErrorCode::invalid_value, static_cast<int>(field.pair_tag)};
                 if (length == 0 || length != slot.size)
                     return Status{ErrorCode::invalid_value, static_cast<int>(field.pair_tag)};
@@ -182,7 +163,7 @@ template <class Unsigned>
         } else if (field.pair_tag != 0) {
             const auto* data_field = find_plan_field(message, field.pair_tag);
             std::uint64_t length{};
-            if (const auto status = group_count_value(message, field, length); !status.ok()) return status;
+            if (const auto status = unsigned_field_value(message, field, length); !status.ok()) return status;
             if (data_field != nullptr && detail::is_present(message, data_field->slot_index)) {
                 if (data_field->wire_type != WireType::binary_data || length == 0 ||
                     length != binary_data_size(message, *data_field))
@@ -212,55 +193,11 @@ template <class Unsigned>
             }
         }
     }
-    for (std::size_t i = 0; i < message.group_count; ++i) {
-        const auto& group = message.groups[i];
-        if (group.count_tag == 0 || group.delimiter_tag == 0 ||
-            (group.entry_count != 0 && group.entries == nullptr) ||
-            group_tag_count(message, group.count_tag) != 1) {
-            return Status{ErrorCode::invalid_value, static_cast<int>(group.count_tag)};
-        }
-        const detail::PlanField* count_field = nullptr;
-        for (std::size_t field_index = 0; field_index < message.field_count; ++field_index) {
-            const auto& field = message.plan[field_index];
-            if (field.group_counter && field.tag == group.count_tag) { count_field = &field; break; }
-        }
-        if (count_field == nullptr || !detail::is_present(message, count_field->slot_index))
-            return Status{ErrorCode::invalid_value, static_cast<int>(group.count_tag)};
-        std::uint64_t stored_count{};
-        if (const auto count_status = group_count_value(message, *count_field, stored_count); !count_status.ok())
-            return count_status;
-        if (stored_count != group.entry_count)
-            return Status{ErrorCode::invalid_value, static_cast<int>(group.count_tag)};
-        for (std::size_t entry_index = 0; entry_index < group.entry_count; ++entry_index) {
-            const auto& entry = group.entries[entry_index];
-            if (entry.field_count == 0 || entry.plan == nullptr || entry.plan[0].tag != group.delimiter_tag ||
-                !detail::is_present(entry, entry.plan[0].slot_index)) {
-                return Status{ErrorCode::invalid_value, static_cast<int>(group.delimiter_tag)};
-            }
-            if (const auto entry_status = validate_message_impl(entry, depth + 1); !entry_status.ok()) return entry_status;
-        }
-    }
-    for (std::size_t i = 0; i < message.field_count; ++i) {
-        const auto& field = message.plan[i];
-        if (!field.group_counter || !detail::is_present(message, field.slot_index)) continue;
-        const auto* group = find_group(message, field.tag);
-        if (group != nullptr) continue;
-        std::uint64_t count{};
-        if (const auto count_status = group_count_value(message, field, count); !count_status.ok()) return count_status;
-        if (count != 0) return Status{ErrorCode::invalid_value, static_cast<int>(field.tag)};
-    }
     return Status::success();
-}
-
-[[nodiscard]] Status validate_message(const detail::MessageView& message) noexcept {
-    return validate_message_impl(message, 0);
 }
 
 [[nodiscard]] std::size_t field_value_size(const detail::MessageView& message,
     const detail::PlanField& field) noexcept {
-    if (field.group_counter) {
-        if (const auto* group = find_group(message, field.tag)) return decimal_digits(group->entry_count);
-    }
     const auto& slot = message.slots[detail::physical_slot_index(message, field.slot_index)];
     switch (field.kind) {
     case FieldKind::character:
@@ -314,12 +251,6 @@ public:
     }
 
     void append_value(const detail::MessageView& message, const detail::PlanField& field) noexcept {
-        if (field.group_counter) {
-            if (const auto* group = find_group(message, field.tag)) {
-                append_unsigned(group->entry_count);
-                return;
-            }
-        }
         const auto& slot = message.slots[detail::physical_slot_index(message, field.slot_index)];
         switch (field.kind) {
         case FieldKind::character:
@@ -366,8 +297,7 @@ private:
 };
 
 [[nodiscard]] Status measure_body_fields(const detail::MessageView& message,
-    std::size_t& body_length, std::size_t depth) noexcept {
-    if (depth > 64) return Status{ErrorCode::invalid_value};
+    std::size_t& body_length) noexcept {
     for (std::size_t i = 0; i < message.field_count; ++i) {
         const auto& field = message.plan[i];
         if (!detail::is_present(message, field.slot_index)) continue;
@@ -386,13 +316,6 @@ private:
             field.prefix_size + value_size + 1 > std::numeric_limits<std::size_t>::max() - body_length)
             return Status{ErrorCode::too_large, static_cast<int>(field.tag)};
         body_length += field.prefix_size + value_size + 1;
-        if (!field.group_counter) continue;
-        const auto* group = find_group(message, field.tag);
-        if (group == nullptr) continue;
-        for (std::size_t entry = 0; entry < group->entry_count; ++entry) {
-            const auto status = measure_body_fields(group->entries[entry], body_length, depth + 1);
-            if (!status.ok()) return status;
-        }
     }
     return Status::success();
 }
@@ -412,11 +335,6 @@ void append_body_fields(const detail::MessageView& message, Writer& writer) noex
         writer.append(std::string_view{field.tag_prefix.data(), field.prefix_size});
         writer.append_value(message, field);
         writer.append(soh);
-        if (!field.group_counter) continue;
-        const auto* group = find_group(message, field.tag);
-        if (group == nullptr) continue;
-        for (std::size_t entry = 0; entry < group->entry_count; ++entry)
-            append_body_fields(group->entries[entry], writer);
     }
 }
 
@@ -472,7 +390,7 @@ void append_body_fields(const detail::MessageView& message, Writer& writer) noex
     if (message.prebuilt_body) {
         if (!add_size(message.value_byte_count)) return Status{ErrorCode::too_large};
     } else {
-        if (const auto status = measure_body_fields(message, body_length, 0); !status.ok()) return status;
+        if (const auto status = measure_body_fields(message, body_length); !status.ok()) return status;
     }
 
     const auto body_length_digits = decimal_digits(body_length);
@@ -565,8 +483,7 @@ private:
 };
 
 [[nodiscard]] Status encode_body_single_pass(const detail::MessageView& message,
-    FastSinglePassWriter& writer, std::size_t depth) noexcept {
-    if (depth > 64) return Status{ErrorCode::invalid_value};
+    FastSinglePassWriter& writer) noexcept {
     if (!message.status.ok()) return message.status;
     if (!message.presence_validated) {
         if (const auto schema_status = detail::validate_schema_presence(message); !schema_status.ok())
@@ -577,9 +494,7 @@ private:
     if (message.field_count != 0 && (message.plan == nullptr || message.slots == nullptr))
         return Status{ErrorCode::invalid_value};
     if (message.value_byte_count != 0 && message.value_bytes == nullptr) return Status{ErrorCode::invalid_value};
-    if (message.group_count != 0 && message.groups == nullptr) return Status{ErrorCode::invalid_value};
 
-    std::size_t matched_groups = 0;
     for (std::size_t i = 0; i < message.field_count; ++i) {
         const auto& field = message.plan[i];
         if (!message.presence_validated && field.slot_index >= message.field_count)
@@ -617,7 +532,7 @@ private:
             const auto* length_field = find_plan_field(message, field.pair_tag);
             if (length_field != nullptr && detail::is_present(message, length_field->slot_index)) {
                 std::uint64_t length{};
-                if (const auto st = group_count_value(message, *length_field, length); !st.ok())
+                if (const auto st = unsigned_field_value(message, *length_field, length); !st.ok())
                     return Status{ErrorCode::invalid_value, static_cast<int>(field.pair_tag)};
                 if (length == 0 || length != slot.size)
                     return Status{ErrorCode::invalid_value, static_cast<int>(field.pair_tag)};
@@ -630,7 +545,7 @@ private:
         } else if (field.pair_tag != 0) {
             const auto* data_field = find_plan_field(message, field.pair_tag);
             std::uint64_t length{};
-            if (const auto st = group_count_value(message, field, length); !st.ok()) return st;
+            if (const auto st = unsigned_field_value(message, field, length); !st.ok()) return st;
             if (data_field != nullptr && detail::is_present(message, data_field->slot_index)) {
                 if (data_field->wire_type != WireType::binary_data || length == 0 ||
                     length != binary_data_size(message, *data_field))
@@ -640,46 +555,24 @@ private:
             }
         }
 
-        const detail::RepeatingGroupView* group = nullptr;
-        if (field.group_counter) {
-            group = find_group(message, field.tag);
-            std::uint64_t stored_count{};
-            if (const auto st = group_count_value(message, field, stored_count); !st.ok()) return st;
-            if (group != nullptr) {
-                if (group->count_tag == 0 || group->delimiter_tag == 0 ||
-                    (group->entry_count != 0 && group->entries == nullptr) ||
-                    group_tag_count(message, group->count_tag) != 1 ||
-                    stored_count != group->entry_count) {
-                    return Status{ErrorCode::invalid_value, static_cast<int>(field.tag)};
-                }
-                ++matched_groups;
-            } else if (stored_count != 0) {
-                return Status{ErrorCode::invalid_value, static_cast<int>(field.tag)};
-            }
-        }
-
         writer.append(std::string_view{field.tag_prefix.data(), field.prefix_size});
         const std::size_t val_start = writer.pos();
-        if (group != nullptr) {
-            writer.append_unsigned(group->entry_count);
-        } else {
-            switch (field.kind) {
-            case FieldKind::character:
-                writer.append(static_cast<char>(slot.scalar));
-                break;
-            case FieldKind::signed_integer:
-                writer.append_signed(std::bit_cast<std::int64_t>(slot.scalar));
-                break;
-            case FieldKind::unsigned_integer:
-                writer.append_unsigned(slot.scalar);
-                break;
-            case FieldKind::decimal:
-                writer.append_decimal(slot);
-                break;
-            case FieldKind::string:
-                writer.append(std::string_view{message.value_bytes == nullptr ? "" : message.value_bytes + slot.offset, slot.size});
-                break;
-            }
+        switch (field.kind) {
+        case FieldKind::character:
+            writer.append(static_cast<char>(slot.scalar));
+            break;
+        case FieldKind::signed_integer:
+            writer.append_signed(std::bit_cast<std::int64_t>(slot.scalar));
+            break;
+        case FieldKind::unsigned_integer:
+            writer.append_unsigned(slot.scalar);
+            break;
+        case FieldKind::decimal:
+            writer.append_decimal(slot);
+            break;
+        case FieldKind::string:
+            writer.append(std::string_view{message.value_bytes == nullptr ? "" : message.value_bytes + slot.offset, slot.size});
+            break;
         }
         if (writer.overflow()) return Status::success();
 
@@ -694,29 +587,13 @@ private:
         }
         writer.append(soh);
         if (writer.overflow()) return Status::success();
-
-        if (group != nullptr) {
-            for (std::size_t entry_index = 0; entry_index < group->entry_count; ++entry_index) {
-                const auto& entry = group->entries[entry_index];
-                if (entry.field_count == 0 || entry.plan == nullptr || entry.plan[0].tag != group->delimiter_tag ||
-                    !detail::is_present(entry, entry.plan[0].slot_index)) {
-                    return Status{ErrorCode::invalid_value, static_cast<int>(group->delimiter_tag)};
-                }
-                if (const auto st = encode_body_single_pass(entry, writer, depth + 1); !st.ok()) return st;
-                if (writer.overflow()) return Status::success();
-            }
-        }
     }
 
-    if (matched_groups != message.group_count) {
-        return validate_message_impl(message, depth);
-    }
     return Status::success();
 }
 
 [[nodiscard]] bool estimate_max_body_bytes(const detail::MessageView& message,
-    std::size_t& total, std::size_t depth) noexcept {
-    if (depth > 64) return false;
+    std::size_t& total) noexcept {
     constexpr std::size_t max_bytes_per_field = 40;
     if (message.field_count > std::numeric_limits<std::size_t>::max() / max_bytes_per_field) return false;
     const std::size_t field_bound = message.field_count * max_bytes_per_field;
@@ -724,16 +601,6 @@ private:
     total += field_bound;
     if (message.value_byte_count > std::numeric_limits<std::size_t>::max() - total) return false;
     total += message.value_byte_count;
-    if (message.group_count != 0) {
-        if (message.groups == nullptr) return false;
-        for (std::size_t g = 0; g < message.group_count; ++g) {
-            const auto& group = message.groups[g];
-            if (group.entry_count != 0 && group.entries == nullptr) return false;
-            for (std::size_t e = 0; e < group.entry_count; ++e) {
-                if (!estimate_max_body_bytes(group.entries[e], total, depth + 1)) return false;
-            }
-        }
-    }
     return true;
 }
 
@@ -779,7 +646,7 @@ Result<std::size_t> encode_fix(detail::MessageView message, SessionHeader header
     std::size_t max_frame_bound = 128 + begin.size() + message.msg_type.size() +
         header.sender_comp_id.size() + header.target_comp_id.size() +
         header.sending_time.size() + header.orig_sending_time.size();
-    const bool bound_ok = estimate_max_body_bytes(message, max_frame_bound, 0);
+    const bool bound_ok = estimate_max_body_bytes(message, max_frame_bound);
 
     // Single-pass direct-write + BodyLength backpatch fast path.
     // Guesses 3-digit BodyLength (100..999 bytes, zero memmove for normal FIX orders/reports).
@@ -817,7 +684,7 @@ Result<std::size_t> encode_fix(detail::MessageView message, SessionHeader header
         }
 
         if (!writer.overflow()) {
-            if (const auto st = encode_body_single_pass(message, writer, 0); !st.ok()) return st;
+            if (const auto st = encode_body_single_pass(message, writer); !st.ok()) return st;
         }
 
         if (!writer.overflow()) {
@@ -931,16 +798,16 @@ Result<std::size_t> encode_fix_body(detail::MessageView message,
         return Status{ErrorCode::invalid_value, tag::msg_type};
 
     std::size_t max_body_bound = 0;
-    const bool bound_ok = estimate_max_body_bytes(message, max_body_bound, 0);
+    const bool bound_ok = estimate_max_body_bytes(message, max_body_bound);
     if (bound_ok && output.size() >= max_body_bound) {
         FastSinglePassWriter writer{output.data(), 0, output.size()};
-        if (const auto st = encode_body_single_pass(message, writer, 0); !st.ok()) return st;
+        if (const auto st = encode_body_single_pass(message, writer); !st.ok()) return st;
         if (!writer.overflow()) return writer.pos();
     }
 
     if (const auto ms = validate_message(message); !ms.ok()) return ms;
     std::size_t body_bytes = 0;
-    if (const auto sz = measure_body_fields(message, body_bytes, 0); !sz.ok()) return sz;
+    if (const auto sz = measure_body_fields(message, body_bytes); !sz.ok()) return sz;
     if (output.size() < body_bytes) return Status{ErrorCode::capacity_exceeded};
     Writer writer{output};
     append_body_fields(message, writer);

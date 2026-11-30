@@ -29,12 +29,6 @@ std::size_t allocation_bytes = 0;
 std::uint64_t result_sink = 0;
 
 constexpr nf::SessionHeader header{"BUY", "SELL", 1, "20261026-12:00:00.000"};
-using OrderShape = nf::Fields<
-    nf::Field<11, nf::FieldKind::string>, nf::Field<55, nf::FieldKind::string>,
-    nf::Field<54, nf::FieldKind::character>, nf::Field<60, nf::FieldKind::string>,
-    nf::Field<38, nf::FieldKind::signed_integer>, nf::Field<40, nf::FieldKind::character>,
-    nf::Field<44, nf::FieldKind::decimal>>;
-
 void require(bool good) {
     if (!good) { std::cerr << "benchmark operation failed\n"; std::exit(1); }
 }
@@ -130,27 +124,6 @@ void measure(std::string_view name, std::size_t iterations, Function operation) 
               << ",\"major_faults\":" << after.ru_majflt - before.ru_majflt << "}\n";
 }
 
-template <class Sequence> struct ShapeFromSequence;
-template <std::size_t... I> struct ShapeFromSequence<std::index_sequence<I...>> {
-    using type = nf::Fields<nf::Field<1000 + I, nf::FieldKind::string>...>;
-};
-
-template <std::size_t S, std::size_t K, std::size_t B>
-void shape_case(std::string_view name, std::size_t iterations) {
-    using Shape = typename ShapeFromSequence<std::make_index_sequence<S>>::type;
-    nf::FixedMessage<"Z", Shape, K * B> message;
-    std::array<char, B> value;
-    value.fill('v');
-    std::array<char, 8192> buffer;
-    measure(name, iterations, [&](std::size_t i) {
-        message.reset();
-        value[0] = static_cast<char>('a' + i % 26);
-        [&]<std::size_t... I>(std::index_sequence<I...>) {
-            (require(message.template set<1000 + I>(std::string_view(value.data(), value.size())).ok()), ...);
-        }(std::make_index_sequence<K>{});
-        encode(message, buffer);
-    });
-}
 } // namespace
 
 extern "C" void* __real_malloc(std::size_t);
@@ -177,19 +150,10 @@ int main(int argc, char** argv) {
         if (converted.ec != std::errc{} || converted.ptr != text.data() + text.size() || iterations < 100 || iterations > 1'000'000) return 2;
     }
     std::array<char, 1024> buffer;
-    nf::FixedMessage<"D", OrderShape, 64> fixed;
-    auto fill_fixed = [&](std::size_t i) {
-        fixed.reset();
-        require(fixed.set<11>("DEMO-001").ok());
-        require(fixed.set<55>("AAPL").ok());
-        require(fixed.set<54>('1').ok());
-        require(fixed.set<60>("20261026-12:00:00.000").ok());
-        require(fixed.set<38>(static_cast<int>(i % 1000 + 1)).ok());
-        require(fixed.set<40>('2').ok());
-        require(fixed.set<44>("150.25"_dec).ok());
-    };
-    fill_fixed(0);
-    const auto encoded = nf::encode_fix44(fixed, header, buffer);
+    const auto encoded = nf::encode_fix44_stream<nf::fix44_sample::NewOrderSingle>(header, buffer, [](auto& w) {
+        w.cl_ord_id("DEMO-001").symbol("AAPL").side('1').transact_time("20261026-12:00:00.000")
+         .order_qty(1).ord_type('2').price("150.25"_dec);
+    });
     require(encoded.ok());
     std::array<char, 1024> stable_frame = buffer;
     const std::string_view wire(stable_frame.data(), encoded.value());
@@ -202,8 +166,6 @@ int main(int argc, char** argv) {
     measure("null_parse_encode", iterations, [&](std::size_t) {
         consume(buffer.data(), null_parse_encode(wire, buffer));
     });
-    measure("fixed_encode", iterations, [&](std::size_t) { encode(fixed, buffer); });
-    measure("fixed_build_encode", iterations, [&](std::size_t i) { fill_fixed(i); encode(fixed, buffer); });
     measure("fluent_build_encode", iterations, [&](std::size_t i) {
         auto value = nf::message<"D">().set<11>("DEMO-001").set<55>("AAPL").set<54>('1')
             .set<60>("20261026-12:00:00.000").set<38>(static_cast<int>(i % 1000 + 1))
@@ -234,21 +196,6 @@ int main(int argc, char** argv) {
         nf::FlatMessageView view;
         require(nf::parse_flat(frame, scratch, view).ok());
         consume(scratch.data(), view.fields().size());
-    });
-    shape_case<2, 2, 8>("shape_S2_K2_B8", iterations);
-    shape_case<8, 8, 8>("shape_S8_K8_B8", iterations);
-    shape_case<32, 2, 8>("shape_S32_K2_B8", iterations);
-    shape_case<32, 32, 8>("shape_S32_K32_B8", iterations);
-    shape_case<8, 8, 128>("shape_S8_K8_B128", iterations);
-    std::vector<nf::FixedMessage<"D", OrderShape, 64>> rotating(8192);
-    for (auto& item : rotating) {
-        require(item.set<11>("DEMO-001").ok()); require(item.set<55>("AAPL").ok());
-        require(item.set<54>('1').ok()); require(item.set<60>("20261026-12:00:00.000").ok());
-        require(item.set<38>(100).ok()); require(item.set<40>('2').ok());
-        require(item.set<44>("150.25"_dec).ok());
-    }
-    measure("rotating_8192_fixed_encode", iterations, [&](std::size_t i) {
-        encode(rotating[(i * 4093) % rotating.size()], buffer);
     });
     return result_sink == 0 ? 1 : 0;
 }

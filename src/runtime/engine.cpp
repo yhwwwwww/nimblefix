@@ -123,8 +123,6 @@ struct OwnedMessageHeader {
     std::size_t presence_offset{};
     std::size_t required_offset{};
     std::size_t msg_type_offset{};
-    std::size_t groups_offset{};
-    std::size_t group_count{};
     std::size_t total_size{};
     Status status{};
     EnumValueValidator enum_value_allowed{};
@@ -209,9 +207,7 @@ struct SenderCommandView {
     return true;
 }
 
-[[nodiscard]] bool message_node_size(const MessageView& message, std::size_t& size,
-    std::size_t depth = 0) noexcept {
-    if (depth > 64 || (message.group_count != 0 && message.groups == nullptr)) return false;
+[[nodiscard]] bool message_storage_size(const MessageView& message, std::size_t& size) noexcept {
     std::size_t cursor = sizeof(OwnedMessageHeader);
     if (!aligned_cursor(cursor, alignof(SlotValue)) ||
         !add_array_size(cursor, message.field_count, sizeof(SlotValue)) ||
@@ -225,23 +221,9 @@ struct SenderCommandView {
             !add_array_size(cursor, (message.field_count + 7) / 8, sizeof(std::uint8_t))) ||
         !aligned_cursor(cursor, alignof(std::uint32_t)) ||
         !add_array_size(cursor, message.required_tag_count, sizeof(std::uint32_t)) ||
-        !add_size(cursor, message.msg_type.size(), cursor) ||
-        !aligned_cursor(cursor, alignof(RepeatingGroupView)) ||
-        !add_array_size(cursor, message.group_count, sizeof(RepeatingGroupView)))
+        !add_size(cursor, message.msg_type.size(), cursor))
         return false;
 
-    for (std::size_t group_index = 0; group_index < message.group_count; ++group_index) {
-        const auto& group = message.groups[group_index];
-        if (group.entry_count != 0 && group.entries == nullptr) return false;
-        if (!aligned_cursor(cursor, alignof(MessageView)) ||
-            !add_array_size(cursor, group.entry_count, sizeof(MessageView))) return false;
-        for (std::size_t entry_index = 0; entry_index < group.entry_count; ++entry_index) {
-            if (!aligned_cursor(cursor, alignof(std::max_align_t))) return false;
-            std::size_t child_size{};
-            if (!message_node_size(group.entries[entry_index], child_size, depth + 1) ||
-                !add_size(cursor, child_size, cursor)) return false;
-        }
-    }
     if (!aligned_cursor(cursor, alignof(std::max_align_t))) return false;
     size = cursor;
     return true;
@@ -254,7 +236,6 @@ struct SenderCommandView {
     header.value_byte_count = message.value_byte_count;
     header.required_count = message.required_tag_count;
     header.msg_type_size = message.msg_type.size();
-    header.group_count = message.group_count;
     header.status = message.status;
     header.enum_value_allowed = message.enum_value_allowed;
     header.has_slot_map = message.slot_map != nullptr;
@@ -270,8 +251,6 @@ struct SenderCommandView {
     header.required_offset = align_up(header.presence_offset +
         (header.has_presence ? (message.field_count + 7) / 8 : 0), alignof(std::uint32_t));
     header.msg_type_offset = header.required_offset + message.required_tag_count * sizeof(std::uint32_t);
-    header.groups_offset = align_up(header.msg_type_offset + message.msg_type.size(),
-        alignof(RepeatingGroupView));
     header.total_size = total_size;
     return header;
 }
@@ -283,7 +262,7 @@ struct SenderCommandView {
     if (message.msg_type.size() > maximum_msg_type_size || session_admin_type(message.msg_type))
         return Status{ErrorCode::managed_field, tag::msg_type};
     bool size_verified = false;
-    if (message.prebuilt_body && message.field_count == 0 && message.group_count == 0 &&
+    if (message.prebuilt_body && message.field_count == 0 &&
         !message.msg_type.empty()) {
         // O(1) upper bound for stream-encoded body: 8/9/35/49/56/34/52/369/10 overhead <= 128 B + comp_ids.
         const std::size_t upper = 128U + local_comp_id.size() + remote_comp_id.size() +
@@ -300,7 +279,7 @@ struct SenderCommandView {
         if (wire_size.value() > max_frame_bytes) return Status{ErrorCode::too_large};
     }
     std::size_t payload_size{};
-    if (!message_node_size(message, payload_size)) return Status{ErrorCode::too_large};
+    if (!message_storage_size(message, payload_size)) return Status{ErrorCode::too_large};
     OwnedMessageLayout result{};
     result.header = make_owned_header(message, payload_size);
     return result;
@@ -310,27 +289,6 @@ struct SenderCommandView {
     OwnedMessageHeader header{};
     std::memcpy(&header, bytes.data(), sizeof(header));
     auto* base = bytes.data();
-    RepeatingGroupView* groups = header.group_count == 0
-        ? nullptr : reinterpret_cast<RepeatingGroupView*>(base + header.groups_offset);
-    if (groups != nullptr) {
-        // Relocate repeating group entry pointers relative to `bytes.data()` so
-        // messages copied from ring arena to scratch remain 100% position-independent.
-        std::size_t cursor = header.groups_offset + header.group_count * sizeof(RepeatingGroupView);
-        for (std::size_t g = 0; g < header.group_count; ++g) {
-            cursor = align_up(cursor, alignof(MessageView));
-            auto* entries = reinterpret_cast<MessageView*>(base + cursor);
-            groups[g].entries = entries;
-            cursor += groups[g].entry_count * sizeof(MessageView);
-            for (std::size_t e = 0; e < groups[g].entry_count; ++e) {
-                cursor = align_up(cursor, alignof(std::max_align_t));
-                OwnedMessageHeader child_header{};
-                std::memcpy(&child_header, base + cursor, sizeof(child_header));
-                auto child = std::span<char>{base + cursor, child_header.total_size};
-                entries[e] = view_owned_message(child);
-                cursor += child_header.total_size;
-            }
-        }
-    }
     return MessageView{
         header.field_count == 0 ? nullptr : reinterpret_cast<const SlotValue*>(base + header.slots_offset),
         header.value_byte_count == 0 ? nullptr : base + header.values_offset,
@@ -345,18 +303,15 @@ struct SenderCommandView {
         header.required_count == 0
             ? nullptr : reinterpret_cast<const std::uint32_t*>(base + header.required_offset),
         header.required_count, header.enum_value_allowed,
-        groups,
-        header.group_count,
         header.prebuilt_body,
         header.prebuilt_body,
         false,
         header.prebuilt_body};
 }
 
-void copy_owned_message(std::span<char> destination, const MessageView& source,
-    std::size_t depth = 0) noexcept {
+void copy_owned_message(std::span<char> destination, const MessageView& source) noexcept {
     std::size_t total_size{};
-    (void)message_node_size(source, total_size, depth);
+    (void)message_storage_size(source, total_size);
     const auto header = make_owned_header(source, total_size);
     std::memcpy(destination.data(), &header, sizeof(header));
     auto* base = destination.data();
@@ -379,27 +334,6 @@ void copy_owned_message(std::span<char> destination, const MessageView& source,
             header.required_count * sizeof(std::uint32_t));
     if (header.msg_type_size != 0)
         std::memcpy(base + header.msg_type_offset, source.msg_type.data(), header.msg_type_size);
-
-    auto* groups = header.group_count == 0 ? nullptr
-        : reinterpret_cast<RepeatingGroupView*>(base + header.groups_offset);
-    std::size_t cursor = header.groups_offset + header.group_count * sizeof(RepeatingGroupView);
-    for (std::size_t group_index = 0; group_index < header.group_count; ++group_index) {
-        const auto& source_group = source.groups[group_index];
-        cursor = align_up(cursor, alignof(MessageView));
-        auto* entries = reinterpret_cast<MessageView*>(base + cursor);
-        std::construct_at(groups + group_index, RepeatingGroupView{source_group.count_tag,
-            source_group.delimiter_tag, entries, source_group.entry_count});
-        cursor += source_group.entry_count * sizeof(MessageView);
-        for (std::size_t entry_index = 0; entry_index < source_group.entry_count; ++entry_index) {
-            cursor = align_up(cursor, alignof(std::max_align_t));
-            std::size_t child_size{};
-            (void)message_node_size(source_group.entries[entry_index], child_size, depth + 1);
-            auto child = std::span<char>{base + cursor, child_size};
-            copy_owned_message(child, source_group.entries[entry_index], depth + 1);
-            std::construct_at(entries + entry_index, view_owned_message(child));
-            cursor += child_size;
-        }
-    }
 }
 
 } // namespace

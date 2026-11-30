@@ -84,15 +84,6 @@ struct LaneWorker {
     std::thread thread;
 };
 
-using RequestShape = nf::Fields<nf::Field<11, nf::FieldKind::string>,
-    nf::Field<55, nf::FieldKind::string>, nf::Field<58, nf::FieldKind::string>,
-    nf::Field<900001, nf::FieldKind::string>, nf::Field<900003, nf::FieldKind::string>>;
-using ReplyShape = nf::Fields<nf::Field<11, nf::FieldKind::string>,
-    nf::Field<17, nf::FieldKind::string>, nf::Field<58, nf::FieldKind::string>,
-    nf::Field<900001, nf::FieldKind::string>>;
-using FixedRequest = nf::FixedMessage<"D", RequestShape, 66'000>;
-using FixedReply = nf::FixedMessage<"8", ReplyShape, 66'000>;
-
 template <std::size_t N>
 std::string_view format_u64(std::uint64_t value, std::array<char, N>& output) noexcept {
     const auto converted = std::to_chars(output.data(), output.data() + output.size(), value);
@@ -308,12 +299,9 @@ void producer_lane_loop(LaneWorker& worker, Sample* samples,
             const auto id_text = format_u64(id, id_buffer);
             const auto origin_text = format_u64(origin, origin_buffer);
             const auto scheduled_text = format_u64(scheduled_ns, scheduled_buffer);
-            FixedRequest message;
-            auto status = message.set<11>(id_text);
-            if (status.ok()) status = message.set<55>("AAPL");
-            if (status.ok()) status = message.set<58>(payload);
-            if (status.ok()) status = message.set<900001>(origin_text);
-            if (status.ok()) status = message.set<900003>(scheduled_text);
+            auto message = nf::message<"D", 5, 66'000>({5, 66'000}).set<11>(id_text).set<55>("AAPL")
+                .set<58>(payload).set<900001>(origin_text).set<900003>(scheduled_text);
+            const auto status = message.status();
             if (!status.ok()) {
                 worker.error_code.store(static_cast<int>(status.code), std::memory_order_release);
                 break;
@@ -428,11 +416,9 @@ int run(const Options& options) {
                 return {nf::ErrorCode::invalid_value};
             std::array<char, 32> origin_buffer{};
             const auto origin_text = format_u64(origin, origin_buffer);
-            FixedReply reply;
-            auto status = reply.set<11>(id_text);
-            if (status.ok()) status = reply.set<17>("EXEC-1");
-            if (status.ok()) status = reply.set<58>(request_payload);
-            if (status.ok()) status = reply.set<900001>(origin_text);
+            auto reply = nf::message<"8", 4, 66'000>({4, 66'000}).set<11>(id_text).set<17>("EXEC-1")
+                .set<58>(request_payload).set<900001>(origin_text);
+            const auto status = reply.status();
             if (!status.ok()) return status;
             if (options.diagnostic_pass)
                 sample.api_start_ns.store(now_ns(), std::memory_order_relaxed);
@@ -613,12 +599,9 @@ int run(const Options& options) {
                         const auto id_text = format_u64(id, id_buffer);
                         const auto origin_text = format_u64(origin, origin_buffer);
                         const auto scheduled_text = format_u64(scheduled_ns, scheduled_buffer);
-                        FixedRequest message;
-                        auto status = message.set<11>(id_text);
-                        if (status.ok()) status = message.set<55>("AAPL");
-                        if (status.ok()) status = message.set<58>(payload);
-                        if (status.ok()) status = message.set<900001>(origin_text);
-                        if (status.ok()) status = message.set<900003>(scheduled_text);
+                        auto message = nf::message<"D", 5, 66'000>({5, 66'000}).set<11>(id_text).set<55>("AAPL")
+                            .set<58>(payload).set<900001>(origin_text).set<900003>(scheduled_text);
+                        const auto status = message.status();
                         if (!status.ok()) {
                             producer_error.store(static_cast<int>(status.code), std::memory_order_release);
                             return;

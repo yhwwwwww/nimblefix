@@ -1967,16 +1967,6 @@ struct SessionDriver::Impl {
 
         // Tight upper-bound reserve so small segments pack densely without premature rotation.
         std::size_t reserve_bound = 192U + message.value_byte_count + message.field_count * 40U;
-        if (message.group_count != 0 && message.groups != nullptr) {
-            for (std::size_t g = 0; g < message.group_count; ++g) {
-                const auto& grp = message.groups[g];
-                if (grp.entries != nullptr) {
-                    for (std::size_t e = 0; e < grp.entry_count; ++e) {
-                        reserve_bound += grp.entries[e].value_byte_count + grp.entries[e].field_count * 40U;
-                    }
-                }
-            }
-        }
         reserve_bound = std::min(config.max_frame_bytes, reserve_bound);
 
         // Zero-copy path: encode directly into pre-faulted mmap Journal payload slot.

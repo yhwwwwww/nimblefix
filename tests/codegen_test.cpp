@@ -88,7 +88,6 @@ int main(int argc, char** argv) {
         CHECK(first.find("struct Schema") != std::string::npos);
         CHECK(first.find("version = \"4.4.0\"") != std::string::npos);
         CHECK(first.find("cl_ord_id(V&& value)") != std::string::npos);
-        CHECK(first.find("set<11>(std::forward<V>(value))") != std::string::npos);
         CHECK(first.find("WireRank<nimblefix::fix44_sample::NewOrderSinglePolicy, 11>") != std::string::npos);
         CHECK(first.find("FieldWireType<nimblefix::fix44_sample::NewOrderSinglePolicy, 60>") != std::string::npos);
         CHECK(first.find("WireType::utc_timestamp") != std::string::npos);

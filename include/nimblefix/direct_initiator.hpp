@@ -804,7 +804,7 @@ public:
     }
 
     // Zero-side-effect CPU cache & branch-predictor dry-run warmup (Chronicle-grade sparse arrival path).
-    // Executes the exact outbound StreamWriter / Fixed encode + BodyLength backpatch + SSE2 CheckSum
+    // Executes the exact outbound StreamWriter encode + BodyLength backpatch + SSE2 CheckSum
     // pipeline into scratch memory WITHOUT advancing MsgSeqNum, writing to the mmap Journal, or
     // touching the socket. Safe to call periodically during quiet markets while disconnected or active.
     template <class Message, class Fn>
@@ -1551,16 +1551,6 @@ private:
 
         // Zero-copy path with tight upper-bound reserve so small segments pack densely.
         std::size_t reserve_bound = 192U + msg.value_byte_count + msg.field_count * 40U;
-        if (msg.group_count != 0 && msg.groups != nullptr) {
-            for (std::size_t g = 0; g < msg.group_count; ++g) {
-                const auto& grp = msg.groups[g];
-                if (grp.entries != nullptr) {
-                    for (std::size_t e = 0; e < grp.entry_count; ++e) {
-                        reserve_bound += grp.entries[e].value_byte_count + grp.entries[e].field_count * 40U;
-                    }
-                }
-            }
-        }
         reserve_bound = std::min(config_.max_frame_bytes, reserve_bound);
 
         JournalRecord committed_rec{};

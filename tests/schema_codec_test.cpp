@@ -5,7 +5,6 @@
 #include <string_view>
 
 #include <nimblefix/schema.hpp>
-#include <nimblefix/group.hpp>
 
 namespace {
 
@@ -220,34 +219,11 @@ void test_wide_group_dictionary_and_error_order() {
     CHECK(status.code == ErrorCode::duplicate_field && status.tag == 100);
 }
 
-void test_bounded_group_builder_payload() {
-    using namespace nimblefix;
-    using PartyEntry = FixedMessage<"G", Fields<Field<448, FieldKind::string>>, 32>;
-    GroupBuilder<453, 448, PartyEntry, 1> group;
-    PartyEntry entry_msg;
-    std::string transient = "PARTY-OWNED";
-    CHECK(entry_msg.set<448>(std::string_view{transient}).ok());
-    transient.assign("destroyed");
-    CHECK(group.add(std::move(entry_msg)).ok());
-    const auto payload = group.view();
-    CHECK(payload.entry_count == 1);
-    if (payload.entry_count != 1) return;
-    const auto& entry = payload.entries[0];
-    CHECK(entry.field_count == 1);
-    CHECK(entry.value_bytes != nullptr);
-    if (entry.value_bytes != nullptr)
-        CHECK((std::string_view{entry.value_bytes, entry.value_byte_count} == "PARTY-OWNED"));
-    PartyEntry second_msg;
-    CHECK(second_msg.set<448>("SECOND").ok());
-    CHECK(group.add(std::move(second_msg)).code == ErrorCode::capacity_exceeded);
-}
-
 } // namespace
 
 int main() {
     test_scalar_validation();
     test_nested_group_projection_and_validation_levels();
-    test_bounded_group_builder_payload();
     test_wide_group_dictionary_and_error_order();
     return failures == 0 ? 0 : 1;
 }

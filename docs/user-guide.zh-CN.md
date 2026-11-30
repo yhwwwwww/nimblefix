@@ -80,7 +80,6 @@ auto write_order = [&](auto& w) {
 ```
 
 > **其他可选出站方式**：
-> - **`Fixed<ByteCap, fix::field::...>`**：适合长期持有、可 `reset()` 原地改写字段并反复重发的固定模板。
 > - **`nf::message<"D">()` / `DynamicMessage`**：适合无字典的 `FlatSchema` 模式或运行期动态自定义 Tag。
 
 ### 入站：零拷贝强类型视图

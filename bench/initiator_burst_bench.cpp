@@ -127,7 +127,7 @@ struct TempDir {
 // ============================================================================
 // Part 0: Pre-TCP Message Construction + Encode micro-benchmark
 // Compares Scheme A (SSO make() + optional), Scheme B (SSO Draft + native if),
-// and Fixed<ByteCap, fix::field::...> on the exact same FIX 4.4 NewOrderSingle!
+// on the same FIX 4.4 NewOrderSingle workload.
 // ============================================================================
 void run_message_construction_bench(std::size_t warmup, std::size_t samples) {
     const std::string utc = current_utc_timestamp();
@@ -186,28 +186,6 @@ void run_message_construction_bench(std::size_t warmup, std::size_t samples) {
         return enc.ok() ? enc.value() : 0;
     });
 
-    // Fixed<128, fix::field::...>
-    using FixedOrder = fix::NewOrderSingle::Fixed<128,
-        fix::field::ClOrdID, fix::field::HandlInst, fix::field::Symbol,
-        fix::field::Side, fix::field::TransactTime, fix::field::OrderQty,
-        fix::field::OrdType, fix::field::Price>;
-    FixedOrder fixed;
-    bench_fn("Strict:   Fixed<128, fix::field::...>", [&](std::size_t i) -> std::size_t {
-        const bool is_limit = (i & 1U) != 0;
-        char id_buf[32];
-        const auto cid = format_cl_ord_id(id_buf, sizeof(id_buf), 1000, i);
-        fixed.reset();
-        (void)fixed.cl_ord_id(cid);
-        (void)fixed.handl_inst('1');
-        (void)fixed.symbol("AAPL");
-        (void)fixed.side('1');
-        (void)fixed.transact_time(utc);
-        (void)fixed.order_qty(nf::Decimal{100, 0});
-        (void)fixed.ord_type(is_limit ? '2' : '1');
-        if (is_limit) (void)fixed.price(nf::Decimal{15025, 2});
-        const auto enc = nf::encode_fix44(fixed, hdr, wire);
-        return enc.ok() ? enc.value() : 0;
-    });
     (void)sink;
 }
 

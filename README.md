@@ -22,7 +22,7 @@ A modern, low-latency C++20 FIX protocol library supporting FIX 4.2, 4.3, 4.4, a
 
 | Layer | CMake / xmake Target | Included Capabilities | External Dependencies |
 | :--- | :--- | :--- | :--- |
-| **Core** | `NimbleFIX::nimblefix_core` / `nimblefix-core` | Streaming codec (`StreamWriter`), `Fixed<...>`, segmented mmap journal, cross-process lock-free SPMC `JournalTailer`, `SessionCore`, nonblocking TCP (`sendmsg` batching), `DirectInitiator`, multi-endpoint failover, lock-free SPSC `DirectSendQueue`, mmap telemetry, `JournalReplayer` | C++20 + `pthread` |
+| **Core** | `NimbleFIX::nimblefix_core` / `nimblefix-core` | Streaming codec (`StreamWriter`), segmented mmap journal, cross-process lock-free SPMC `JournalTailer`, `SessionCore`, nonblocking TCP (`sendmsg` batching), `DirectInitiator`, multi-endpoint failover, lock-free SPSC `DirectSendQueue`, mmap telemetry, `JournalReplayer` | C++20 + `pthread` |
 | **Core + TLS** | `NimbleFIX::nimblefix_core_tls` / `nimblefix-core-tls` | Everything in Core + nonblocking OpenSSL 3 `DirectTlsTransport` (TLS 1.2/1.3, CA/SAN verification, mTLS) | OpenSSL 3+ |
 | **Full Runtime** | `NimbleFIX::nimblefix` / `nimblefix` | Everything above + `Engine<Schema, Inline\|Queued>`, multi-core `ShardedEngine`, Acceptor, pluggable `IoBackend` (`epoll` / `busy_poll` / `io_uring`), MPSC `Sender`, SPSC `ProducerLane`, optional runtime XML (`NimbleFIX::nimblefix_xml`) | Optional `liburing`, `libxml2` |
 

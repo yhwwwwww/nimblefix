@@ -20,7 +20,7 @@ NimbleFIX is structured as a three-layer C++20 FIX protocol library. Every hot-p
 | Core + TLS:   DirectTlsTransport (OpenSSL 3, TLS 1.2/1.3, CA/SAN, mTLS)     |
 |               (NimbleFIX::nimblefix_core_tls)                               |
 +-----------------------------------------------------------------------------+
-| Core:         Streaming Codec (StreamWriter / Fixed), Generated Schemas,    |
+| Core:         Streaming Codec (StreamWriter), Generated Schemas,            |
 |               Segmented mmap Journal (SSE4.2 CRC32C, SPMC JournalTailer),   |
 |               SessionCore, TcpTransport (write_batch/sendmsg),            |
 |               DirectInitiator, ConnectionStrategy Failover,               |
@@ -46,7 +46,6 @@ The primary outbound API streams typed FIX fields directly into the destination 
 | API | Mutability / Control Flow | Allocation | Reuse | Primary Use |
 | :--- | :--- | :--- | :--- | :--- |
 | **Streaming (Default)**: `send_stream<Msg>(fn)` / `encode_stream<Msg>` | Native `if`/`for`, `std::optional<T>`, nested groups, `w.header()` | 0 heap alloc | Stateless lambda | Fastest & most flexible production API (~110–150 ns) |
-| **Fixed Template**: `NewOrderSingle::Fixed<ByteCap, fix::field::...>` | Fixed declared field set, presence bitmap | 0 heap alloc (stack buffer) | `reset()` in-place reuse | Reusable pre-populated message templates |
 | **Untyped / Runtime**: `nf::message<"D">()` / `DynamicMessage` | Arbitrary runtime `(tag, value)` pairs | SSO / heap | Mutable | Low-level admin frames & dynamic venue tags |
 
 ### Compact Member Indexing & Subset Codegen

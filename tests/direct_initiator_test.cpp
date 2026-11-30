@@ -259,21 +259,6 @@ void test_zero_alloc_zero_lock_zero_fsync_steady_state() {
         }, "SELL", "BUY", 2 + i, t1));
     }
 
-    using OrderShape = nf::Fields<
-        nf::Field<11, nf::FieldKind::string>,
-        nf::Field<55, nf::FieldKind::string>,
-        nf::Field<54, nf::FieldKind::character>,
-        nf::Field<60, nf::FieldKind::string>,
-        nf::Field<38, nf::FieldKind::decimal>,
-        nf::Field<40, nf::FieldKind::character>>;
-    fix::NewOrderSingleFixed<OrderShape, 128> order;
-    CHECK(order.cl_ord_id("ORD-HOT").ok());
-    CHECK(order.symbol("AAPL").ok());
-    CHECK(order.side('1').ok());
-    CHECK(order.transact_time(t1).ok());
-    CHECK(order.order_qty(nf::Decimal{100, 0}).ok());
-    CHECK(order.ord_type('1').ok());
-
     // Enable strict zero-malloc / zero-mutex / zero-fsync audit across 200 full round-trips!
     g_malloc_calls.store(0, std::memory_order_relaxed);
     g_mutex_calls.store(0, std::memory_order_relaxed);
@@ -281,7 +266,10 @@ void test_zero_alloc_zero_lock_zero_fsync_steady_state() {
     g_audit_hot_path.store(true, std::memory_order_release);
 
     for (std::uint64_t i = 0; i < 200; ++i) {
-        const auto seq = init.send(order, 10 + i, t1);
+        const auto seq = init.send_stream<fix::NewOrderSingle>([](auto& w) {
+            w.cl_ord_id("ORD-HOT").symbol("AAPL").side('1').transact_time(t1)
+             .order_qty(nf::Decimal{100, 0}).ord_type('1');
+        }, 10 + i, t1);
         CHECK(seq.ok() && seq.value() == 2 + i);
         init.transport().tx_wire.clear();
         init.transport().rx_wire.assign(peer_reports[i]);
@@ -313,24 +301,14 @@ void test_restart_recovery_resend_replay_and_gapfill() {
         CHECK(init.poll_once(1, t0).ok());
         CHECK(init.is_active());
 
-        using OrderShape = nf::Fields<
-            nf::Field<11, nf::FieldKind::string>,
-            nf::Field<55, nf::FieldKind::string>,
-            nf::Field<54, nf::FieldKind::character>,
-            nf::Field<60, nf::FieldKind::string>,
-            nf::Field<38, nf::FieldKind::decimal>,
-            nf::Field<40, nf::FieldKind::character>>;
-        fix::NewOrderSingleFixed<OrderShape, 128> o1;
-        CHECK(o1.cl_ord_id("ORD-1").ok()); CHECK(o1.symbol("AAPL").ok()); CHECK(o1.side('1').ok());
-        CHECK(o1.transact_time(t1).ok()); CHECK(o1.order_qty(nf::Decimal{10, 0}).ok());
-        CHECK(o1.ord_type('1').ok());
-        CHECK(init.send(o1, 2, t1).value() == 2);
-
-        o1.reset();
-        CHECK(o1.cl_ord_id("ORD-2").ok()); CHECK(o1.symbol("MSFT").ok()); CHECK(o1.side('2').ok());
-        CHECK(o1.transact_time(t1).ok()); CHECK(o1.order_qty(nf::Decimal{20, 0}).ok());
-        CHECK(o1.ord_type('1').ok());
-        CHECK(init.send(o1, 3, t1).value() == 3);
+        CHECK(init.send_stream<fix::NewOrderSingle>([](auto& w) {
+            w.cl_ord_id("ORD-1").symbol("AAPL").side('1').transact_time(t1)
+             .order_qty(nf::Decimal{10, 0}).ord_type('1');
+        }, 2, t1).value() == 2);
+        CHECK(init.send_stream<fix::NewOrderSingle>([](auto& w) {
+            w.cl_ord_id("ORD-2").symbol("MSFT").side('2').transact_time(t1)
+             .order_qty(nf::Decimal{20, 0}).ord_type('1');
+        }, 3, t1).value() == 3);
 
         init.transport().push_from_peer(make_stream_frame<fix::ExecutionReport>([](auto& w) {
             w.order_id("O1").exec_id("E1").cl_ord_id("ORD-1").exec_type('0')
@@ -467,7 +445,7 @@ void test_default_session_key_auto_derivation() {
     CHECK(opened.ok());
 }
 
-void test_named_fixed_enqueue_batch_and_spsc_queue() {
+void test_stream_enqueue_batch_and_spsc_queue() {
     TempDir dir;
     nf::DirectInitiatorConfig cfg{};
     cfg.host = "127.0.0.1";
@@ -503,32 +481,19 @@ void test_named_fixed_enqueue_batch_and_spsc_queue() {
     CHECK(init.poll_once(2, t0).ok());
     CHECK(init.is_active());
 
-    // 1. Named zero-alloc Fixed<ByteCapacity, fix::field::...> + enqueue() + write_batch coalescing.
-    using FastOrder = fix::NewOrderSingle::Fixed<128,
-        fix::field::ClOrdID,
-        fix::field::Symbol,
-        fix::field::Side,
-        fix::field::TransactTime,
-        fix::field::OrderQty,
-        fix::field::OrdType>;
-
-    FastOrder order;
+    // 1. Stream enqueue + write_batch coalescing.
     g_malloc_calls.store(0);
     g_mutex_calls.store(0);
     g_fsync_calls.store(0);
     g_audit_hot_path.store(true);
     for (int i = 0; i < 10; ++i) {
-        order.reset();
         char cid[16] = "BATCH-00";
         cid[6] = static_cast<char>('0' + (i / 10));
         cid[7] = static_cast<char>('0' + (i % 10));
-        CHECK(order.cl_ord_id(std::string_view{cid, 8}).ok());
-        CHECK(order.symbol("AAPL").ok());
-        CHECK(order.side('1').ok());
-        CHECK(order.transact_time(t1).ok());
-        CHECK(order.order_qty(nf::Decimal{100, 0}).ok());
-        CHECK(order.ord_type('1').ok());
-        const auto seq = init.enqueue(order, 10, t1);
+        const auto seq = init.enqueue_stream<fix::NewOrderSingle>([&](auto& w) {
+            w.cl_ord_id(std::string_view{cid, 8}).symbol("AAPL").side('1').transact_time(t1)
+             .order_qty(nf::Decimal{100, 0}).ord_type('1');
+        }, 10, t1);
         CHECK(seq.ok() && seq.value() == static_cast<std::uint64_t>(2 + i));
     }
     CHECK(init.transport().tx_wire.empty()); // Enqueued only; no socket write yet.
@@ -561,21 +526,16 @@ void test_named_fixed_enqueue_batch_and_spsc_queue() {
     constexpr int total_queued = 100;
     std::atomic<bool> producer_done{false};
     std::thread producer([&] {
-        FastOrder local_order;
         for (int i = 0; i < total_queued; ++i) {
-            local_order.reset();
             char cid[16] = "SPSC-000";
             cid[5] = static_cast<char>('0' + (i / 100));
             cid[6] = static_cast<char>('0' + ((i / 10) % 10));
             cid[7] = static_cast<char>('0' + (i % 10));
-            (void)local_order.cl_ord_id(std::string_view{cid, 8});
-            (void)local_order.symbol("MSFT");
-            (void)local_order.side('2');
-            (void)local_order.transact_time(t2);
-            (void)local_order.order_qty(nf::Decimal{50, 0});
-            (void)local_order.ord_type('1');
             while (true) {
-                const auto st = queue.try_push(local_order);
+                const auto st = queue.try_push_stream<fix::NewOrderSingle>([&](auto& w) {
+                    w.cl_ord_id(std::string_view{cid, 8}).symbol("MSFT").side('2').transact_time(t2)
+                     .order_qty(nf::Decimal{50, 0}).ord_type('1');
+                });
                 if (st.ok()) break;
                 if (st.code == nf::ErrorCode::queue_full) {
                     std::this_thread::yield();
@@ -1819,17 +1779,6 @@ void test_zero_side_effect_dry_run_warmup() {
     auto init = std::move(opened).value();
 
     // 1. Warmup works even before connect() (while disconnected), with zero state/journal/wire mutation.
-    using WarmShape = nf::Fields<
-        fix::field::ClOrdID, fix::field::Symbol, fix::field::Side,
-        fix::field::TransactTime, fix::field::OrderQty, fix::field::OrdType>;
-    fix::NewOrderSingleFixed<WarmShape, 128> fixed_ord{};
-    CHECK(fixed_ord.cl_ord_id("WARM-FIXED").ok());
-    CHECK(fixed_ord.symbol("AAPL").ok());
-    CHECK(fixed_ord.side('1').ok());
-    CHECK(fixed_ord.transact_time(t0).ok());
-    CHECK(fixed_ord.order_qty(nf::Decimal{100, 0}).ok());
-    CHECK(fixed_ord.ord_type('1').ok());
-
     const std::string sample_er = make_stream_frame<fix::ExecutionReport>([](auto& w) {
         w.order_id("WO1").exec_id("WE1").cl_ord_id("WARM-1").exec_type('0')
          .ord_status('0').symbol("AAPL").side('1')
@@ -1874,8 +1823,6 @@ void test_zero_side_effect_dry_run_warmup() {
              .order_qty(nf::Decimal{10, 0}).ord_type('2').price(nf::Decimal{18525, 2});
         }, t1);
         CHECK(ws.ok() && ws.value() > 64U);
-        const auto wf = init.warmup(fixed_ord, t1);
-        CHECK(wf.ok() && wf.value() > 64U);
         CHECK(init.warmup_inbound(sample_er).ok());
     }
     g_audit_hot_path.store(false, std::memory_order_release);
@@ -1900,7 +1847,7 @@ void test_zero_side_effect_dry_run_warmup() {
 
 int main() {
     test_default_session_key_auto_derivation();
-    test_named_fixed_enqueue_batch_and_spsc_queue();
+    test_stream_enqueue_batch_and_spsc_queue();
     test_zero_alloc_zero_lock_zero_fsync_steady_state();
     test_restart_recovery_resend_replay_and_gapfill();
     test_sigkill_crash_recovery_redelivers_uncommitted_delivery();

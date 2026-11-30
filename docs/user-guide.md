@@ -80,7 +80,6 @@ auto write_order = [&](auto& w) {
 ```
 
 > **Other outbound options**:
-> - **`Fixed<ByteCap, fix::field::...>`**: Holds a reusable, in-place-mutable message template across sends (`reset()` + overwrite fields).
 > - **`nf::message<"D">()` / `DynamicMessage`**: For untyped `FlatSchema` mode or runtime-determined custom tags.
 
 ### Inbound: Zero-Copy Typed Views

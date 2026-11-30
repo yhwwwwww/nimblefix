@@ -37,7 +37,6 @@ cmake --build build-cmake --target initiator-burst-bench -j
 | :--- | ---: | ---: | :---: |
 | **Streaming**: `encode_fix44_stream<NewOrderSingle>` + native `if` | **121.0 ns** | **131.0 ns** | **0** |
 | **Streaming**: `encode_fix44_stream<NewOrderSingle>` + `std::optional` | **121.0 ns** | **150.0 ns** | **0** |
-| **Fixed**: `NewOrderSingle::Fixed<128, fix::field::...>` | **211.0 ns** | **250.0 ns** | **0** |
 
 ### Workloads 1–4: Initiator Send Mode Comparison (Loopback TCP + FIX 4.4 + mmap Journal)
 
@@ -97,7 +96,6 @@ Workload: Full 912-field FIX 4.4 `NewOrderSingle` (7 scalars including `Price` +
 | Boundary | p50 | p95 | p99 | Throughput | Heap Allocs |
 | :--- | ---: | ---: | ---: | ---: | :---: |
 | **User Encode (`StreamWriter`)** (`encode_fix44_stream`, no session/journal) | **120.0 ns** | 130.0 ns | **150.0 ns** | **8,384,696 msgs/s** | **0** |
-| **User Encode (`Fixed`)** (in-loop fill + `encode_fix44`, no session/journal) | 280.0 ns | 310.0 ns | 321.0 ns | 3,528,826 msgs/s | **0** |
 | **Pre-TCP Outbound** (`DirectInitiator::send_stream` + mmap journal) | **220.0 ns** | 301.0 ns | **441.0 ns** | **4,261,906 msgs/s** | **0** |
 | **Pre-TCP Inbound** (frame + parse + 912-field Schema + dual journal records + callback) | **531.0 ns** | 631.0 ns | **851.0 ns** | **1,813,728 msgs/s** | **0** |
 | **Pre-TCP Combined** (total pure FIX engine round-trip budget) | **751.0 ns** | 933.0 ns | **1,242.0 ns** | **1,272,285 rt/s** | **0** |
@@ -171,7 +169,6 @@ cmake --build build-cmake --target quickfix-parity-bench -j
 | Suite | NimbleFIX (p50 / p99 / alloc) | QuickFIX 1.16.0 (p50 / p99 / alloc) | Speedup (p50) |
 | :--- | :--- | :--- | ---: |
 | **Suite 1: Codec Encode** (`StreamWriter`) | **151 ns** / **161 ns** / **0.00** (6.22M/s) | 1,302 ns / 1,343 ns / 19.00 (765k/s) | **8.62×** |
-| **Suite 1: Codec Encode** (`Fixed`) | **301 ns** / **341 ns** / **0.00** (3.27M/s) | 1,302 ns / 1,343 ns / 19.00 (765k/s) | **4.33×** |
 | **Suite 2: Parse + Full `FIX44.xml` Strict + Typed Read** | **311 ns** / **331 ns** / **0.00** (3.15M/s) | 2,394 ns / 2,725 ns / 15.00 (411k/s) | **7.70×** |
 | **Suite 3: TCP Initiator Ping-Pong RTT** (`DirectInitiator`) | **8.79 µs** / **13.18 µs** / **0.00** (106k rt/s) | 23.56 µs / 32.44 µs / 35.06 (42.4k rt/s) | **2.68×** |
 | **Suite 3: TCP Initiator Ping-Pong RTT** (`Engine busy_poll`) | **10.30 µs** / **17.65 µs** / **0.00** (86.2k rt/s) | 23.56 µs / 32.44 µs / 35.06 (42.4k rt/s) | **2.29×** |

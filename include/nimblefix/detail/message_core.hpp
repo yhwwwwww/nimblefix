@@ -71,17 +71,11 @@ struct Field {
 template <class... FieldTypes>
 struct FieldList {};
 
-template <class... FieldTypes>
-struct Fields {};
-
 template <class Policy, std::uint32_t Tag>
 struct WireRank : std::integral_constant<std::size_t, unranked_field_rank> {};
 
 template <class Policy, std::uint32_t Tag>
 struct FieldWireType : std::integral_constant<WireType, WireType::unspecified> {};
-
-template <class Policy, std::uint32_t Tag>
-struct GroupCountTag : std::false_type {};
 
 template <class Policy, std::uint32_t Tag>
 struct FieldPairTag : std::integral_constant<std::uint32_t, 0> {};
@@ -291,7 +285,6 @@ struct PlanField {
     std::uint32_t pair_tag{};
     FieldKind kind{};
     WireType wire_type{};
-    bool group_counter{};
     bool needs_policy_check{true};
     std::uint8_t prefix_size{};
     std::uint8_t pair_prefix_size{};
@@ -300,15 +293,6 @@ struct PlanField {
 };
 
 using EnumValueValidator = bool (*)(std::uint32_t, std::string_view) noexcept;
-
-struct MessageView;
-
-struct RepeatingGroupView {
-    std::uint32_t count_tag{};
-    std::uint32_t delimiter_tag{};
-    const MessageView* entries{};
-    std::size_t entry_count{};
-};
 
 struct MessageView {
     const SlotValue* slots{};
@@ -323,8 +307,6 @@ struct MessageView {
     const std::uint32_t* required_tags{};
     std::size_t required_tag_count{};
     EnumValueValidator enum_value_allowed{};
-    const RepeatingGroupView* groups{};
-    std::size_t group_count{};
     bool prevalidated_scalars{};
     bool presence_validated{};
     bool static_plan{};
@@ -408,13 +390,6 @@ template <class Policy, std::uint32_t Tag>
     }
     return true;
 }
-
-template <class Policy, class Shape>
-struct fixed_shape_allowed;
-
-template <class Policy, class... F>
-struct fixed_shape_allowed<Policy, Fields<F...>>
-    : std::bool_constant<(policy_allows_tag<Policy, F::tag>() && ...)> {};
 
 [[nodiscard]] inline Status validate_schema_presence(const MessageView& message) noexcept {
     if (message.field_count != 0 && message.plan == nullptr) return Status{ErrorCode::invalid_value};
@@ -637,7 +612,6 @@ consteval PlanField make_single_plan_field() {
     field.slot_index = 0;
     field.kind = Kind;
     field.wire_type = Type;
-    field.group_counter = GroupCountTag<Policy, Tag>::value;
     field.needs_policy_check = FieldNeedsPolicyCheck<Policy, Tag>::value;
     field.pair_tag = FieldPairTag<Policy, Tag>::value;
     std::array<char, 9> digits{};
@@ -839,60 +813,6 @@ struct EncodingPlan {
     inline static constexpr auto fields = make_plan<Policy>(CanonicalShape{});
 };
 
-template <class Shape>
-struct ShapeTraits;
-
-template <class... F>
-struct ShapeTraits<Fields<F...>> {
-    static constexpr std::size_t size = sizeof...(F);
-};
-
-template <class Shape, std::uint32_t Tag>
-struct field_index;
-
-template <std::uint32_t Tag>
-struct field_index<Fields<>, Tag> : std::integral_constant<std::size_t, 0> {};
-
-template <std::uint32_t Tag, class First, class... Rest>
-struct field_index<Fields<First, Rest...>, Tag> : std::integral_constant<std::size_t,
-    First::tag == Tag ? 0 : 1 + field_index<Fields<Rest...>, Tag>::value> {};
-
-template <class Shape, std::uint32_t Tag>
-inline constexpr bool shape_contains_tag_v = field_index<Shape, Tag>::value < ShapeTraits<Shape>::size;
-
-template <class Shape, std::uint32_t Tag>
-struct shape_field_by_tag;
-
-template <std::uint32_t Tag, class First, class... Rest>
-struct shape_field_by_tag<Fields<First, Rest...>, Tag> : std::conditional_t<First::tag == Tag,
-    std::type_identity<First>, shape_field_by_tag<Fields<Rest...>, Tag>> {};
-
-template <std::uint32_t Tag>
-struct shape_field_by_tag<Fields<>, Tag> {};
-
-template <class Policy, class Shape>
-struct fixed_shape_to_list_with_policy;
-
-template <class Policy, class... F>
-struct fixed_shape_to_list_with_policy<Policy, Fields<F...>> {
-    using type = FieldList<Field<F::tag, F::kind,
-        (F::rank == unranked_field_rank ? WireRank<Policy, F::tag>::value : F::rank),
-        (F::wire_type == WireType::unspecified ? FieldWireType<Policy, F::tag>::value : F::wire_type)>...>;
-};
-
-template <class Policy, class Shape>
-using fixed_shape_field_list_t = typename fixed_shape_to_list_with_policy<Policy, Shape>::type;
-
-template <class Shape>
-struct shape_unique;
-
-template <>
-struct shape_unique<Fields<>> : std::true_type {};
-
-template <class First, class... Rest>
-struct shape_unique<Fields<First, Rest...>> : std::bool_constant<
-    !contains_tag<FieldList<Rest...>, First::tag>::value && shape_unique<Fields<Rest...>>::value> {};
-
 template <class T>
 [[nodiscard]] inline std::string_view as_string_view(T&& value) noexcept {
     if constexpr (std::is_same_v<std::remove_cvref_t<T>, std::string>) {
@@ -1005,260 +925,6 @@ template <FixedString MsgType, std::size_t InlineSlots = 16, std::size_t InlineB
     return StaticMessage<MsgType, FieldList<>, InlineSlots, InlineBytes>{limits};
 }
 
-namespace detail {
-template <class Policy, class = void>
-struct policy_schema_alias {};
-
-template <class Policy>
-struct policy_schema_alias<Policy, std::void_t<typename Policy::schema_type>> {
-    using schema_type = typename Policy::schema_type;
-};
-} // namespace detail
-
-template <FixedString MsgType, class Shape, std::size_t ByteCapacity = 4096,
-    class Policy = FlatMessagePolicy<MsgType>>
-class FixedShapeMessage : public detail::policy_schema_alias<Policy> {
-    static_assert(detail::ShapeTraits<Shape>::size <= std::numeric_limits<std::uint32_t>::max());
-    static_assert(ByteCapacity <= std::numeric_limits<std::uint32_t>::max());
-    static_assert(detail::shape_unique<Shape>::value, "Fields cannot declare a tag more than once");
-    static_assert(detail::fixed_shape_allowed<Policy, Shape>::value,
-        "Fields declares a tag that is not allowed by this generated message");
-    using PhysicalShape = detail::fixed_shape_field_list_t<Policy, Shape>;
-    using CanonicalShape = typename detail::canonical_shape<Policy, PhysicalShape>::type;
-    using Plan = detail::EncodingPlan<Policy, MsgType, CanonicalShape>;
-    static constexpr const auto& plan_ = Plan::fields;
-    static constexpr auto slot_map_ = detail::make_slot_map(PhysicalShape{});
-    static constexpr std::size_t field_count_ = detail::ShapeTraits<Shape>::size;
-    static constexpr std::size_t presence_size_ = (field_count_ + 7) / 8;
-
-public:
-    using shape_type = Shape;
-    using policy_type = Policy;
-    using plan_type = Plan;
-    static constexpr std::size_t attached_group_count = 0;
-    static constexpr std::string_view msg_type = MsgType.view();
-    static constexpr std::size_t slot_count = field_count_;
-    static constexpr std::size_t slot_storage_bytes = field_count_ * sizeof(detail::SlotValue);
-    static constexpr std::size_t presence_storage_bytes = presence_size_;
-    static constexpr std::size_t value_storage_capacity = ByteCapacity;
-    static constexpr const auto& encoding_plan = Plan::fields;
-    static constexpr const auto& physical_slot_map = slot_map_;
-
-    FixedShapeMessage() noexcept {}
-    FixedShapeMessage(const FixedShapeMessage&) = delete;
-    FixedShapeMessage& operator=(const FixedShapeMessage&) = delete;
-    FixedShapeMessage(FixedShapeMessage&& other) noexcept { move_from(other); }
-    FixedShapeMessage& operator=(FixedShapeMessage&& other) noexcept {
-        if (this != &other) move_from(other);
-        return *this;
-    }
-
-    [[nodiscard]] Status status() const noexcept { return view().status; }
-
-    void reset() noexcept {
-        for (auto& bits : presence_) bits = 0;
-        byte_count_ = 0;
-        status_ = Status::success();
-    }
-
-    template <std::uint32_t Tag, class V>
-    [[nodiscard]] Status set(V&& value) noexcept {
-        static_assert(Tag > 0 && Tag <= detail::maximum_fix_tag, "FIX tags must be in 1..999999999");
-        static_assert(!detail::is_managed_tag(Tag), "session and framing tags are engine managed");
-        static_assert(detail::shape_contains_tag_v<Shape, Tag>, "set<Tag> must name a field in Fields");
-        static_assert(detail::policy_allows_tag<Policy, Tag>(), "tag is not allowed by this generated message");
-        using Declared = typename detail::shape_field_by_tag<Shape, Tag>::type;
-        static_assert(detail::supported_value_v<V>, "unsupported static FIX field value type");
-        constexpr auto policy_wire_type = FieldWireType<Policy, Tag>::value;
-        constexpr auto declared_wire_type = policy_wire_type == WireType::unspecified
-            ? Declared::wire_type : policy_wire_type;
-        static_assert(detail::wire_value_compatible_v<declared_wire_type, V>,
-            "value type does not match the declared Fields wire type");
-        static_assert((declared_wire_type == WireType::unspecified && detail::value_kind_v<V> == Declared::kind) ||
-            (declared_wire_type != WireType::unspecified &&
-                (detail::wire_field_kind_v<declared_wire_type> == Declared::kind ||
-                 (declared_wire_type == WireType::integer && Declared::kind == FieldKind::unsigned_integer))),
-            "value type does not match the declared Fields kind or XML wire type");
-        if (!status_.ok()) return status_;
-        std::string_view text{};
-        if constexpr (detail::is_string_v<V>) {
-            text = detail::as_string_view(std::forward<V>(value));
-            if constexpr (declared_wire_type != WireType::binary_data) {
-                if (!detail::is_valid_text(text)) {
-                    status_ = Status{ErrorCode::invalid_value, static_cast<int>(Tag)};
-                    return status_;
-                }
-            } else if (text.empty() || text.data() == nullptr) {
-                // FIX TagValue binary DATA fields require Length > 0.
-                status_ = Status{ErrorCode::invalid_value, static_cast<int>(Tag)};
-                return status_;
-            }
-            if constexpr (declared_wire_type == WireType::utc_timestamp) {
-                if (!detail::is_valid_utc_timestamp(text)) {
-                    status_ = Status{ErrorCode::invalid_timestamp, static_cast<int>(Tag)};
-                    return status_;
-                }
-            }
-        }
-        constexpr auto index = detail::field_index<Shape, Tag>::value;
-        auto& slot = slots_[index];
-        std::size_t byte_count = byte_count_;
-        Status result{};
-        if constexpr (detail::is_string_v<V>) {
-            const bool was_present = (presence_[index / 8] & static_cast<std::uint8_t>(1U << (index % 8))) != 0;
-            if (was_present) {
-                const char* external_source = text.data();
-                const auto old_offset = static_cast<std::size_t>(slot.offset);
-                const auto old_reserved = static_cast<std::size_t>(slot.scalar);
-                if (old_offset > byte_count_ || old_reserved > byte_count_ - old_offset) {
-                    result = Status{ErrorCode::invalid_value};
-                } else {
-                    const auto old_end = old_offset + old_reserved;
-                    const auto retained_count = byte_count_ - old_reserved;
-                    if (retained_count > ByteCapacity || text.size() > ByteCapacity - retained_count) {
-                        result = Status{ErrorCode::capacity_exceeded};
-                    } else {
-                        const auto new_count = retained_count + text.size();
-                        bool input_in_arena = false;
-                        std::size_t input_offset = 0;
-                        if constexpr (ByteCapacity != 0) {
-                            const auto source_address = reinterpret_cast<std::uintptr_t>(text.data());
-                            const auto arena_address = reinterpret_cast<std::uintptr_t>(bytes_.data());
-                            if (source_address >= arena_address && source_address - arena_address <= ByteCapacity) {
-                                input_offset = static_cast<std::size_t>(source_address - arena_address);
-                                if (input_offset > byte_count_ || text.size() > byte_count_ - input_offset) {
-                                    result = Status{ErrorCode::invalid_value};
-                                } else {
-                                    input_in_arena = true;
-                                }
-                            }
-                        }
-
-                        const auto size_delta = text.size() > old_reserved
-                            ? text.size() - old_reserved : old_reserved - text.size();
-                        const bool growing = text.size() > old_reserved;
-                        const bool aliases_shifted_tail = input_in_arena && input_offset >= old_end;
-                        const bool crosses_shift_boundary = input_in_arena && input_offset < old_end &&
-                            text.size() > old_end - input_offset;
-                        const auto apply_shift = [&](const char* source_ptr, bool source_in_arena) noexcept {
-                            if (result.ok() && size_delta != 0) {
-                                const auto tail_size = byte_count_ - old_end;
-                                if (growing) {
-                                    std::memmove(bytes_.data() + old_end + size_delta,
-                                        bytes_.data() + old_end, tail_size);
-                                } else {
-                                    std::memmove(bytes_.data() + old_offset + text.size(),
-                                        bytes_.data() + old_end, tail_size);
-                                }
-                                for (std::size_t plan_index = 0; plan_index < plan_.size(); ++plan_index) {
-                                    if (plan_[plan_index].kind != FieldKind::string) continue;
-                                    const auto physical = slot_map_[plan_index];
-                                    if (physical == index ||
-                                        (presence_[physical / 8] & static_cast<std::uint8_t>(1U << (physical % 8))) == 0) {
-                                        continue;
-                                    }
-                                    auto& other = slots_[physical];
-                                    if (other.offset >= old_end) {
-                                        other.offset = static_cast<std::uint32_t>(growing
-                                            ? static_cast<std::size_t>(other.offset) + size_delta
-                                            : static_cast<std::size_t>(other.offset) - size_delta);
-                                    }
-                                }
-                                if (aliases_shifted_tail) {
-                                    input_offset = growing ? input_offset + size_delta : input_offset - size_delta;
-                                }
-                                byte_count = new_count;
-                            }
-                            if (result.ok()) {
-                                const auto* source = source_in_arena ? bytes_.data() + input_offset : source_ptr;
-                                if (!text.empty()) std::memmove(bytes_.data() + old_offset, source, text.size());
-                                slot.size = static_cast<std::uint32_t>(text.size());
-                                slot.scalar = text.size();
-                            }
-                        };
-                        if (result.ok() && crosses_shift_boundary) {
-                            // Only touch stack scratch if the substring genuinely crosses the shift boundary.
-                            std::array<char, ByteCapacity> aliased_input;
-                            std::memcpy(aliased_input.data(), text.data(), text.size());
-                            apply_shift(aliased_input.data(), false);
-                        } else {
-                            apply_shift(external_source, input_in_arena);
-                        }
-                    }
-                }
-            } else {
-                if (text.size() > ByteCapacity - byte_count_) {
-                    result = Status{ErrorCode::capacity_exceeded};
-                } else {
-                    slot.offset = static_cast<std::uint32_t>(byte_count_);
-                    slot.size = static_cast<std::uint32_t>(text.size());
-                    slot.scalar = text.size();
-                    if (!text.empty()) std::memmove(bytes_.data() + byte_count_, text.data(), text.size());
-                    byte_count += text.size();
-                }
-            }
-        } else {
-            result = detail::store_typed_slot_value<declared_wire_type>(slot, bytes_.data(), byte_count,
-                ByteCapacity, std::forward<V>(value));
-        }
-        if (!result.ok()) {
-            status_ = Status{result.code, static_cast<int>(Tag)};
-            return status_;
-        }
-        byte_count_ = byte_count;
-        presence_[index / 8] |= static_cast<std::uint8_t>(1U << (index % 8));
-        return Status::success();
-    }
-
-    [[nodiscard]] detail::MessageView view() const noexcept {
-        detail::MessageView result{slots_.data(), bytes_.data(), byte_count_, plan_.data(), slot_map_.data(),
-            plan_.size(), presence_.data(), msg_type, status_};
-        result.prevalidated_scalars = true;
-        result.static_plan = true;
-        detail::attach_policy_validation<Policy>(result);
-        if (result.status.ok()) {
-            if (result.required_tag_count != 0) {
-                std::size_t required_index = 0;
-                for (std::size_t i = 0; i < plan_.size() && required_index < result.required_tag_count; ++i) {
-                    if (plan_[i].tag != result.required_tags[required_index]) continue;
-                    const auto physical = slot_map_[i];
-                    if ((presence_[physical / 8] & static_cast<std::uint8_t>(1U << (physical % 8))) == 0) {
-                        result.status = Status{ErrorCode::required_field_missing, static_cast<int>(plan_[i].tag)};
-                        break;
-                    }
-                    ++required_index;
-                }
-                if (result.status.ok() && required_index < result.required_tag_count) {
-                    result.status = Status{ErrorCode::required_field_missing,
-                        static_cast<int>(result.required_tags[required_index])};
-                }
-            }
-            result.presence_validated = result.status.ok();
-        }
-        return result;
-    }
-
-private:
-    void move_from(FixedShapeMessage& other) noexcept {
-        slots_ = other.slots_;
-        presence_ = other.presence_;
-        byte_count_ = other.byte_count_;
-        status_ = other.status_;
-        if (byte_count_ != 0) std::memcpy(bytes_.data(), other.bytes_.data(), byte_count_);
-        other.reset();
-    }
-
-    std::array<detail::SlotValue, field_count_> slots_;
-    std::array<std::uint8_t, presence_size_> presence_{};
-    std::array<char, ByteCapacity> bytes_;
-    std::size_t byte_count_{};
-    Status status_{};
-};
-
-template <FixedString MsgType, class Shape, std::size_t ByteCapacity = 4096,
-    class Policy = FlatMessagePolicy<MsgType>>
-using FixedMessage = FixedShapeMessage<MsgType, Shape, ByteCapacity, Policy>;
-
 template <class Policy, FixedString MsgType, class Shape,
           std::size_t InlineSlots, std::size_t InlineBytes>
 class MessageBuilder {
@@ -1275,7 +941,6 @@ public:
     using policy_type = Policy;
     using canonical_shape_type = CanonicalShape;
     using plan_type = Plan;
-    static constexpr std::size_t attached_group_count = 0;
     static constexpr std::string_view msg_type = MsgType.view();
     static constexpr std::size_t slot_count = field_count_;
     static constexpr std::size_t slot_storage_bytes = field_count_ * sizeof(detail::SlotValue);

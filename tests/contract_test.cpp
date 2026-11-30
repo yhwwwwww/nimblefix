@@ -79,12 +79,6 @@ void independent_wire_fixture() {
 }
 
 void sparse_and_owned() {
-    using Near = nf::FixedMessage<"Z", nf::Fields<nf::Field<11, nf::FieldKind::string>, nf::Field<55, nf::FieldKind::string>>, 32>;
-    using Far = nf::FixedMessage<"Z", nf::Fields<nf::Field<11, nf::FieldKind::string>, nf::Field<900001, nf::FieldKind::string>>, 32>;
-    static_assert(Near::slot_count == 2 && Far::slot_count == 2);
-    static_assert(sizeof(Near) == sizeof(Far));
-    static_assert(Near::slot_storage_bytes == 32 && Far::slot_storage_bytes == 32);
-
     std::string changing = "temporary";
     auto value = nf::message<"Z">().set<11>(std::string_view{changing}).set<55>("A=B");
     changing.assign(50, 'x');
@@ -123,63 +117,11 @@ void boundaries() {
     CHECK(!nf::encode_fix44(message, {"B\001UY", "SELL", 1, header.sending_time}, output).ok());
 }
 
-void fixed_string_reference_model() {
-    using Shape = nf::Fields<nf::Field<11, nf::FieldKind::string>,
-        nf::Field<55, nf::FieldKind::string>, nf::Field<900001, nf::FieldKind::string>>;
-    nf::FixedMessage<"Z", Shape, 48> message;
-    std::array<std::string, 3> reference;
-    std::uint32_t state = 123456789;
-    auto random = [&]() { state = state * 1664525U + 1013904223U; return state; };
-    constexpr std::array<std::uint32_t, 3> tags{11, 55, 900001};
-    for (unsigned iteration = 0; iteration < 2000; ++iteration) {
-        const std::size_t index = random() % 3;
-        std::string value(1 + random() % 20, static_cast<char>('a' + random() % 26));
-        std::string_view source = value;
-        // Include substrings spanning multiple arena values, so an update
-        // must preserve bytes that straddle its own compaction boundary.
-        const auto arena = message.view();
-        if (arena.value_byte_count != 0 && random() % 2 != 0) {
-            const auto offset = random() % arena.value_byte_count;
-            const auto count = 1 + random() % (arena.value_byte_count - offset);
-            source = {arena.value_bytes + offset, count};
-            value = std::string(source);
-        }
-        std::size_t expected_bytes = value.size();
-        for (std::size_t i = 0; i < reference.size(); ++i)
-            if (i != index) expected_bytes += reference[i].size();
-        nf::Status status;
-        if (index == 0) status = message.set<11>(source);
-        else if (index == 1) status = message.set<55>(source);
-        else status = message.set<900001>(source);
-        if (expected_bytes > 48) {
-            CHECK(status.code == nf::ErrorCode::capacity_exceeded);
-            message.reset();
-            reference.fill({});
-            continue;
-        }
-        CHECK(status.ok());
-        reference[index] = value;
-        std::array<char, 512> output;
-        const auto encoded = nf::encode_fix44(message, header, output);
-        CHECK(encoded.ok());
-        nf::FrameView frame;
-        CHECK(nf::inspect_frame({output.data(), encoded.value()}, frame).ok());
-        nf::FlatMessageView view;
-        std::array<nf::FieldView, 16> scratch;
-        CHECK(nf::parse_flat(frame, scratch, view).ok());
-        for (std::size_t i = 0; i < reference.size(); ++i) {
-            const auto found = view.find_unique(tags[i]);
-            if (reference[i].empty()) CHECK(found.error().code == nf::ErrorCode::missing_field);
-            else { CHECK(found.ok()); CHECK(found.value().value == reference[i]); }
-        }
-    }
-}
 } // namespace
 
 int main() {
     independent_wire_fixture();
     sparse_and_owned();
     boundaries();
-    fixed_string_reference_model();
     std::cout << "public codec contracts passed\n";
 }

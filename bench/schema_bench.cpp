@@ -54,10 +54,6 @@ void consume(std::uint64_t value) noexcept {
 struct CaseMeta {
     std::size_t wire_bytes{};
     std::size_t instance_bytes{};
-    std::size_t initialization_bytes{};
-    std::size_t visited_slots{};
-    std::size_t active_indices{};
-    std::size_t sort_comparisons{};
 };
 
 struct Sample {
@@ -94,9 +90,7 @@ void measure(std::string_view name, std::size_t iterations, CaseMeta meta, Funct
     for (std::size_t i = 0; i < samples.size(); ++i) {
         const auto& sample = samples[i];
         std::cout << name << ',' << i << ',' << sample.ns << ',' << sample.allocations << ','
-                  << sample.allocated_bytes << ',' << meta.wire_bytes << ',' << meta.instance_bytes << ','
-                  << meta.initialization_bytes << ',' << meta.visited_slots << ',' << meta.active_indices << ','
-                  << meta.sort_comparisons << '\n';
+                  << sample.allocated_bytes << ',' << meta.wire_bytes << ',' << meta.instance_bytes << '\n';
     }
     std::cerr << "{\"case\":\"" << name << "\",\"samples\":" << iterations
               << ",\"warmup\":" << warmup << ",\"wall_ns\":" << wall_ns
@@ -212,7 +206,7 @@ private:
     unsigned checksum_{};
 };
 
-// Fixed canonical body order from the generated FIX44 NewOrderSingle plan:
+// Canonical body order from the generated FIX44 NewOrderSingle plan:
 // 11, 21, 55, 54, 60, 38, 40. This reference does no schema, enum, or
 // required-field validation; its fixed input domain is checked separately.
 [[nodiscard]] bool direct_ordered_writer(const DirectValues& values, std::span<char> output,
@@ -255,312 +249,6 @@ private:
     for (const char ch : suffix) if (!writer.append(ch)) return false;
     written = writer.size();
     return true;
-}
-
-template <class Seq>
-struct SyntheticShapeFromSeq;
-
-template <std::size_t... I>
-struct SyntheticShapeFromSeq<std::index_sequence<I...>> {
-    using type = nf::Fields<nf::Field<1000 + I, nf::FieldKind::string>...>;
-};
-
-template <std::size_t S>
-using SyntheticShape = typename SyntheticShapeFromSeq<std::make_index_sequence<S>>::type;
-
-struct RefSlot {
-    std::uint32_t tag{};
-    std::string_view value{};
-    bool present{};
-};
-
-template <std::size_t S>
-struct ShapeLocalReference {
-    std::array<RefSlot, S> slots{};
-    void reset() noexcept { for (auto& slot : slots) slot = {}; }
-    void set(std::size_t index, std::string_view value, std::uint32_t tag = 0) noexcept {
-        slots[index] = {tag == 0 ? static_cast<std::uint32_t>(1000 + index) : tag, value, true};
-    }
-    template <class Function>
-    void enumerate(Function&& function, std::size_t& visited) const noexcept {
-        for (const auto& slot : slots) {
-            ++visited;
-            if (slot.present) function(slot.tag, slot.value);
-        }
-    }
-};
-
-template <std::size_t N>
-struct FullSchemaDenseReference {
-    std::array<RefSlot, N> slots{};
-    void reset() noexcept { for (auto& slot : slots) slot = {}; }
-    void set(std::size_t index, std::string_view value, std::uint32_t tag = 0) noexcept {
-        slots[index] = {tag == 0 ? static_cast<std::uint32_t>(1000 + index) : tag, value, true};
-    }
-    template <class Function>
-    void enumerate(Function&& function, std::size_t& visited) const noexcept {
-        for (const auto& slot : slots) {
-            ++visited;
-            if (slot.present) function(slot.tag, slot.value);
-        }
-    }
-};
-
-template <std::size_t K>
-struct ActiveIndexReference {
-    std::array<RefSlot, K> slots{};
-    std::array<std::size_t, K> active{};
-    std::size_t count{};
-    std::size_t comparisons{};
-
-    void reset() noexcept { slots = {}; active = {}; count = comparisons = 0; }
-
-    void insert_sorted(std::size_t index, std::string_view value, std::uint32_t tag = 0) noexcept {
-        std::size_t at = count;
-        while (at != 0) {
-            ++comparisons;
-            if (active[at - 1] < index) break;
-            active[at] = active[at - 1];
-            slots[at] = slots[at - 1];
-            --at;
-        }
-        active[at] = index;
-        slots[at] = {tag == 0 ? static_cast<std::uint32_t>(1000 + index) : tag, value, true};
-        ++count;
-    }
-
-    template <class Function>
-    void enumerate(Function&& function, std::size_t& visited) const noexcept {
-        for (std::size_t i = 0; i < count; ++i) {
-            ++visited;
-            function(slots[i].tag, slots[i].value);
-        }
-    }
-};
-
-template <std::size_t S, std::size_t K, std::size_t B>
-struct SparseCase {
-    using Shape = SyntheticShape<S>;
-    using Actual = nf::FixedMessage<"Z", Shape, K * B>;
-    static_assert(K <= S && K > 0 && B > 0);
-    static constexpr std::size_t dense_size = nf::fix44::Schema::field_count;
-
-    std::array<char, B> value_buffer{};
-    std::string_view value{};
-    ShapeLocalReference<S> local{};
-    FullSchemaDenseReference<dense_size> dense{};
-    ActiveIndexReference<K> active{};
-    std::array<char, max_frame_bytes> wire_buffer{};
-    std::array<nf::FieldView, S + 16> parse_scratch{};
-    std::array<nf::FieldView, K> actual_fields{};
-    std::size_t wire_size{};
-
-    SparseCase() {
-        value_buffer.fill('x');
-        value_buffer[0] = 'a';
-        value = {value_buffer.data(), value_buffer.size()};
-        build_actual();
-        initialize_refs();
-        cross_check_refs();
-    }
-
-    template <std::size_t... I>
-    void set_actual(Actual& message, std::index_sequence<I...>) {
-        ((I < K ? static_cast<void>(require(message.template set<1000 + I>(value).ok(),
-            "test-only actual encoder rejected a matrix value")) : static_cast<void>(0)), ...);
-    }
-
-    void build_actual() {
-        Actual message;
-        set_actual(message, std::make_index_sequence<S>{});
-        const auto encoded = nf::encode_fix44(message, header, wire_buffer);
-        require(encoded.ok(), "test-only actual encoder failed matrix payload");
-        wire_size = encoded.value();
-        nf::FlatMessageView flat{};
-        require(parse_frame({wire_buffer.data(), wire_size}, parse_scratch, flat).ok(),
-            "test-only actual matrix payload did not parse");
-        std::size_t count = 0;
-        for (const auto& field : flat.fields()) {
-            if (field.tag >= 1000 && field.tag < 1000 + S) {
-                require(count < actual_fields.size(), "matrix parser produced too many application fields");
-                actual_fields[count++] = field;
-            }
-        }
-        require(count == K, "actual encoder matrix field count differs from K");
-    }
-
-    void initialize_refs() {
-        local.reset(); dense.reset(); active.reset();
-        for (std::size_t i = K; i != 0; --i) {
-            const auto index = i - 1;
-            local.set(index, value);
-            dense.set(index, value);
-            active.insert_sorted(index, value);
-        }
-    }
-
-    template <class Candidate>
-    void compare(const Candidate& candidate, std::string_view label) const {
-        std::size_t found = 0, visited = 0;
-        candidate.enumerate([&](std::uint32_t tag, std::string_view text) {
-            if (found >= actual_fields.size() || actual_fields[found].tag != tag ||
-                actual_fields[found].value != text) {
-                std::cerr << "schema benchmark failed: " << label << " disagrees with actual encoder wire\n";
-                std::exit(1);
-            }
-            ++found;
-        }, visited);
-        require(found == K, "reference and actual encoder field counts differ");
-    }
-
-    void cross_check_refs() const {
-        compare(local, "shape-local");
-        compare(dense, "full-schema dense");
-        compare(active, "active-index sparse");
-    }
-
-    void run(std::size_t iterations, std::string_view suffix) {
-        const std::string label{suffix};
-        measure(std::string{"shape_local_fill_enumerate_"} + label, iterations,
-            {wire_size, sizeof(local), sizeof(local.slots), S, 0, 0}, [&](std::size_t) {
-                local.reset();
-                for (std::size_t i = K; i != 0; --i) local.set(i - 1, value);
-                std::size_t visited = 0;
-                std::uint64_t sum = 0;
-                local.enumerate([&](std::uint32_t tag, std::string_view text) { sum += tag + text.size(); }, visited);
-                consume(sum + visited);
-            });
-        measure(std::string{"full_schema_dense_fill_enumerate_"} + label, iterations,
-            {wire_size, sizeof(dense), sizeof(dense.slots), dense_size, 0, 0}, [&](std::size_t) {
-                dense.reset();
-                for (std::size_t i = K; i != 0; --i) dense.set(i - 1, value);
-                std::size_t visited = 0;
-                std::uint64_t sum = 0;
-                dense.enumerate([&](std::uint32_t tag, std::string_view text) { sum += tag + text.size(); }, visited);
-                consume(sum + visited);
-            });
-        measure(std::string{"active_index_sparse_fill_enumerate_"} + label, iterations,
-            {wire_size, sizeof(active), sizeof(active.slots) + sizeof(active.active), K, K,
-                K * (K - 1) / 2}, [&](std::size_t) {
-                active.reset();
-                for (std::size_t i = K; i != 0; --i) active.insert_sorted(i - 1, value);
-                std::size_t visited = 0;
-                std::uint64_t sum = 0;
-                active.enumerate([&](std::uint32_t tag, std::string_view text) { sum += tag + text.size(); }, visited);
-                consume(sum + visited + active.comparisons);
-            });
-    }
-};
-
-struct FixedOrderReferences {
-    static constexpr std::array<std::uint32_t, 7> tags{11, 21, 55, 54, 60, 38, 40};
-    static constexpr std::size_t dense_size = nf::fix44::Schema::field_count;
-    std::array<nf::FieldView, tags.size()> expected{};
-    ShapeLocalReference<tags.size()> local{};
-    FullSchemaDenseReference<dense_size> dense{};
-    ActiveIndexReference<tags.size()> active{};
-    std::size_t wire_bytes{};
-    std::size_t value_bytes{};
-
-    FixedOrderReferences(const nf::FlatMessageView& parsed, std::size_t frame_bytes)
-        : wire_bytes(frame_bytes) {
-        std::size_t found = 0;
-        for (const auto& field : parsed.fields()) {
-            if (found < tags.size() && field.tag == tags[found]) expected[found++] = field;
-        }
-        require(found == tags.size(), "FIX44 reference fixture is missing a canonical NewOrderSingle field");
-        for (const auto& field : expected) value_bytes += field.value.size();
-        reset_and_fill();
-        cross_check();
-    }
-
-    void reset_and_fill() {
-        local.reset(); dense.reset(); active.reset();
-        for (std::size_t i = tags.size(); i != 0; --i) {
-            const auto index = i - 1;
-            local.set(index, expected[index].value, expected[index].tag);
-            dense.set(index, expected[index].value, expected[index].tag);
-            active.insert_sorted(index, expected[index].value, expected[index].tag);
-        }
-    }
-
-    template <class Candidate>
-    void cross_check(const Candidate& candidate, std::string_view name) const {
-        std::size_t count = 0, visits = 0;
-        candidate.enumerate([&](std::uint32_t tag, std::string_view value) {
-            if (count >= expected.size() || expected[count].tag != tag || expected[count].value != value) {
-                std::cerr << "schema benchmark failed: " << name << " differs from fixed FIX44 payload\n";
-                std::exit(1);
-            }
-            ++count;
-        }, visits);
-        require(count == expected.size(), "fixed-payload reference field count mismatch");
-    }
-
-    void cross_check() const {
-        cross_check(local, "shape-local reference");
-        cross_check(dense, "dense reference");
-        cross_check(active, "active-index reference");
-    }
-
-    void run(std::size_t iterations) {
-        reset_and_fill();
-        const auto label = std::string{"_same_fix44_payload_S7_K7_B"} +
-            std::to_string(value_bytes) + "_N" + std::to_string(dense_size);
-        measure(std::string{"shape_local_fill_enumerate"} + label, iterations,
-            {wire_bytes, sizeof(local), sizeof(local.slots), tags.size(), 0, 0}, [&](std::size_t) {
-                local.reset();
-                for (std::size_t i = tags.size(); i != 0; --i) {
-                    const auto index = i - 1;
-                    local.set(index, expected[index].value, expected[index].tag);
-                }
-                std::size_t visited = 0;
-                std::uint64_t sum = 0;
-                local.enumerate([&](std::uint32_t tag, std::string_view value) {
-                    sum += tag + value.size();
-                }, visited);
-                consume(sum + visited);
-            });
-        measure(std::string{"full_schema_dense_fill_enumerate"} + label, iterations,
-            {wire_bytes, sizeof(dense), sizeof(dense.slots), dense_size, 0, 0}, [&](std::size_t) {
-                dense.reset();
-                for (std::size_t i = tags.size(); i != 0; --i) {
-                    const auto index = i - 1;
-                    dense.set(index, expected[index].value, expected[index].tag);
-                }
-                std::size_t visited = 0;
-                std::uint64_t sum = 0;
-                dense.enumerate([&](std::uint32_t tag, std::string_view value) {
-                    sum += tag + value.size();
-                }, visited);
-                consume(sum + visited);
-            });
-        measure(std::string{"active_index_sparse_fill_enumerate"} + label, iterations,
-            {wire_bytes, sizeof(active), sizeof(active.slots) + sizeof(active.active),
-                tags.size(), tags.size(), tags.size() * (tags.size() - 1) / 2}, [&](std::size_t) {
-                active.reset();
-                for (std::size_t i = tags.size(); i != 0; --i) {
-                    const auto index = i - 1;
-                    active.insert_sorted(index, expected[index].value, expected[index].tag);
-                }
-                std::size_t visited = 0;
-                std::uint64_t sum = 0;
-                active.enumerate([&](std::uint32_t tag, std::string_view value) {
-                    sum += tag + value.size();
-                }, visited);
-                consume(sum + visited + active.comparisons);
-            });
-    }
-};
-
-template <std::size_t S, std::size_t K, std::size_t B>
-void run_sparse_case(std::size_t iterations) {
-    SparseCase<S, K, B> test;
-    char label[64];
-    const auto result = std::snprintf(label, sizeof(label), "S%zu_K%zu_B%zu_N%zu", S, K, B,
-        nf::fix44::Schema::field_count);
-    require(result > 0 && static_cast<std::size_t>(result) < sizeof(label), "case label formatting failed");
-    test.run(iterations, label);
 }
 
 struct OrderInput {
@@ -706,10 +394,9 @@ int main(int argc, char** argv) {
     verify_error_boundaries({buffer.data(), encoded_size});
     verify_order({buffer.data(), encoded_size}, hot_cl_ord_id);
 
-    std::cout << "case,iteration,elapsed_ns,allocation_calls,allocation_bytes,wire_bytes,instance_bytes,"
-                 "initialization_bytes,visited_slots,active_indices,sort_comparisons\n";
+    std::cout << "case,iteration,elapsed_ns,allocation_calls,allocation_bytes,wire_bytes,instance_bytes\n";
     const auto workset = make_workset(workset_size);
-    const CaseMeta generated_meta{encoded_size, sizeof(nf::fix44::NewOrderSingle::Writer), 0, 7, 0, 0};
+    const CaseMeta generated_meta{encoded_size, sizeof(nf::fix44::NewOrderSingle::Writer)};
     measure("fix44_generated_build_encode_hot", iterations, generated_meta, [&](std::size_t) {
         const auto size = encode_order(hot_cl_ord_id, 100, buffer);
         consume(size + static_cast<unsigned char>(buffer[size - 1]));
@@ -727,7 +414,7 @@ int main(int argc, char** argv) {
     require(dynamic_fixture.ok() && dynamic_fixture.value() == static_fixture_size &&
         std::memcmp(buffer.data(), direct_buffer.data(), static_fixture_size) == 0,
         "dynamic and generated order wire differ");
-    const CaseMeta dynamic_meta{encoded_size, sizeof(nf::DynamicMessage), 0, 7, 0, 0};
+    const CaseMeta dynamic_meta{encoded_size, sizeof(nf::DynamicMessage)};
     measure("dynamic_runtime_tags_build_encode", iterations, dynamic_meta, [&](std::size_t) {
         auto message = make_dynamic_order();
         const auto result = nf::encode_fix44(message, header, direct_buffer);
@@ -746,24 +433,19 @@ int main(int argc, char** argv) {
     require(fixture_size == encoded_size, "rotating and hot orders produced different wire sizes");
     require(parse_frame({buffer.data(), fixture_size}, flat_scratch, parsed).ok(),
         "benchmark fixture parse failed");
-    const auto parsed_field_count = parsed.fields().size();
-    FixedOrderReferences same_payload_refs{parsed, fixture_size};
-    measure("fix44_parse_flat", iterations, {encoded_size, sizeof(nf::FlatMessageView), 0,
-        parsed_field_count, 0, 0}, [&](std::size_t) {
+    measure("fix44_parse_flat", iterations, {encoded_size, sizeof(nf::FlatMessageView)}, [&](std::size_t) {
         std::array<nf::FieldView, 128> scratch;
         nf::FlatMessageView flat{};
         require(parse_frame({buffer.data(), encoded_size}, scratch, flat).ok(), "flat parse failed");
         consume(flat.fields().size() + flat.fields().back().tag);
     });
-    measure("fix44_strict_validation_only", iterations, {encoded_size, sizeof(parsed), 0,
-        parsed_field_count, 0, 0}, [&](std::size_t) {
+    measure("fix44_strict_validation_only", iterations, {encoded_size, sizeof(parsed)}, [&](std::size_t) {
         const auto status = nf::validate_schema_message(nf::fix44::Schema::descriptor(), parsed,
             nf::ValidationLevel::strict);
         require(status.ok(), "strict FIX44 validation failed");
         consume(parsed.fields().size());
     });
-    measure("fix44_typed_parse_strict_get", iterations, {encoded_size, sizeof(nf::fix44::NewOrderSingleView), 0,
-        parsed_field_count, 0, 0}, [&](std::size_t) {
+    measure("fix44_typed_parse_strict_get", iterations, {encoded_size, sizeof(nf::fix44::NewOrderSingleView)}, [&](std::size_t) {
         std::array<nf::FieldView, 128> scratch;
         nf::FlatMessageView flat{};
         require(parse_frame({buffer.data(), encoded_size}, scratch, flat).ok(), "typed parse flat stage failed");
@@ -775,28 +457,20 @@ int main(int argc, char** argv) {
         require(id.ok() && qty.ok(), "typed FIX44 getters failed");
         consume(id.value().size() + static_cast<std::uint64_t>(qty.value().coefficient()));
     });
-    measure("fix44_direct_bounded_ordered_writer", iterations, {encoded_size, sizeof(DirectValues), 0,
-        7, 0, 0}, [&](std::size_t) {
+    measure("fix44_direct_bounded_ordered_writer", iterations, {encoded_size, sizeof(DirectValues)}, [&](std::size_t) {
         std::size_t size = 0;
         require(direct_ordered_writer(direct_values, direct_buffer, size), "direct writer rejected valid payload");
         consume(size + static_cast<unsigned char>(direct_buffer[size - 1]));
     });
-    same_payload_refs.run(iterations);
 
     std::size_t group_wire_size = 0;
     verify_group_roundtrip(buffer, group_wire_size);
     measure("fix44_group_build_encode_parse_validate_project", iterations,
-        {group_wire_size, sizeof(nf::fix44::ExecutionReport::Writer), 0, 17, 3, 0}, [&](std::size_t) {
+        {group_wire_size, sizeof(nf::fix44::ExecutionReport::Writer)}, [&](std::size_t) {
         std::size_t size = 0;
         verify_group_roundtrip(buffer, size);
         consume(size + 3);
     });
-
-    run_sparse_case<8, 2, 8>(iterations);
-    run_sparse_case<8, 8, 8>(iterations);
-    run_sparse_case<32, 2, 8>(iterations);
-    run_sparse_case<32, 8, 64>(iterations);
-    run_sparse_case<32, 32, 128>(iterations);
 
     if (result_sink == 0) fail("result sink remained zero");
     if (collect_pmu) {

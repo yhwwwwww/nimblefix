@@ -46,8 +46,6 @@ int main(int argc, char** argv) {
         {"runtime_tag", R"(int tag = 11; auto x = nf::message<"D">().set(tag, "a");)", "set", 0},
         {"binary_float", R"(auto x = nf::message<"D">().set<44>(1.25);)", "unsupported static FIX", 0},
         {"invalid_decimal_literal", R"(constexpr auto x = "not-a-price"_dec;)", "constant expression", 0},
-        {"unshaped_set", R"(nf::FixedMessage<"D", nf::Fields<nf::Field<11, nf::FieldKind::string>>> x; (void)x.set<55>("a");)", "must name a field", 0},
-        {"wrong_fixed_type", R"(nf::FixedMessage<"D", nf::Fields<nf::Field<11, nf::FieldKind::string>>> x; (void)x.set<11>(4);)", "value type does not match", 0},
         // Generated cases
         {"quantity_string", R"(auto& w = *static_cast<nf::fix44_sample::NewOrderSingle::Writer*>(nullptr); (void)w.order_qty("bad");)", "generated FIX field type", 1},
         {"tagged_price_string", R"(auto& w = *static_cast<nf::fix44_sample::NewOrderSingle::Writer*>(nullptr); (void)w.set<44>("bad");)", "generated FIX field type", 1},

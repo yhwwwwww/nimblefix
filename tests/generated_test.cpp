@@ -16,7 +16,7 @@ void check(bool condition) {
     if (!condition) ++failures;
 }
 
-void test_generated_stream_and_fixed() {
+void test_generated_stream() {
     using namespace nimblefix;
     using namespace nimblefix::literals;
     namespace fix44 = nimblefix::fix44_sample;
@@ -30,37 +30,8 @@ void test_generated_stream_and_fixed() {
     static_assert(FieldWireType<fix44::NewOrderSinglePolicy, 38>::value == WireType::decimal);
     static_assert(FieldWireType<fix44::NewOrderSinglePolicy, 60>::value == WireType::utc_timestamp);
 
-    using OrderFixed = fix44::NewOrderSingle::Fixed<
-        128,
-        fix44::field::Price,
-        fix44::field::ClOrdID,
-        fix44::field::Symbol,
-        fix44::field::Side,
-        fix44::field::TransactTime,
-        fix44::field::OrderQty,
-        fix44::field::OrdType>;
-    static_assert(OrderFixed::slot_count == 7);
-    static_assert(OrderFixed::slot_storage_bytes == 7 * sizeof(detail::SlotValue));
-    static_assert(OrderFixed::encoding_plan[0].tag == 11 &&
-                  OrderFixed::encoding_plan[1].tag == 55 &&
-                  OrderFixed::encoding_plan[2].tag == 54 &&
-                  OrderFixed::encoding_plan[3].tag == 60 &&
-                  OrderFixed::encoding_plan[4].tag == 38 &&
-                  OrderFixed::encoding_plan[5].tag == 40 &&
-                  OrderFixed::encoding_plan[6].tag == 44);
-
-    OrderFixed fixed;
-    check(fixed.price("150.25"_dec).ok());
-    check(fixed.cl_ord_id("client-1").ok());
-    check(fixed.symbol("AAPL").ok());
-    check(fixed.side('1').ok());
-    check(fixed.transact_time("20261026-12:30:45").ok());
-    check(fixed.order_qty(100).ok());
-    check(fixed.ord_type('2').ok());
-
     std::array<char, 512> named_output{};
     std::array<char, 512> tagged_output{};
-    std::array<char, 512> fixed_output{};
     const SessionHeader header{
         .sender_comp_id = "BUY",
         .target_comp_id = "SELL",
@@ -87,15 +58,12 @@ void test_generated_stream_and_fixed() {
              .set<40>('2')
              .set<44>("150.25"_dec);
         });
-    const auto fixed_size = encode_fix44(fixed, header, fixed_output);
-    check(named_size.ok() && tagged_size.ok() && fixed_size.ok());
-    if (!named_size.ok() || !tagged_size.ok() || !fixed_size.ok()) return;
+    check(named_size.ok() && tagged_size.ok());
+    if (!named_size.ok() || !tagged_size.ok()) return;
 
     const std::string_view named_frame{named_output.data(), named_size.value()};
     const std::string_view tagged_frame{tagged_output.data(), tagged_size.value()};
-    const std::string_view fixed_frame{fixed_output.data(), fixed_size.value()};
     check(named_frame == tagged_frame);
-    check(named_frame == fixed_frame);
 
     const auto cl_ord_id = named_frame.find("11=client-1\x01");
     const auto symbol = named_frame.find("55=AAPL\x01");
@@ -227,6 +195,6 @@ void test_generated_stream_and_fixed() {
 } // namespace
 
 int main() {
-    test_generated_stream_and_fixed();
+    test_generated_stream();
     return failures == 0 ? 0 : 1;
 }

@@ -1,6 +1,5 @@
 #include <nimblefix/engine.hpp>
 #include <nimblefix/fix44.hpp>
-#include <nimblefix/group.hpp>
 #include <nimblefix/message.hpp>
 #include <nimblefix/session.hpp>
 #include <nimblefix/sharded_engine.hpp>
@@ -46,58 +45,12 @@ inline std::uint64_t now_ns() noexcept {
 // Exact 0.1.0 / DirectInitiator parity FIX 4.4 workload:
 // Inbound NewOrderSingle (7 scalar fields incl. Price + 3-field NoPartyIDs repeating group)
 // Outbound ExecutionReport (11 business fields populated inside handler on every order).
-using OrderShape = nf::Fields<
-    nf::Field<11, nf::FieldKind::string>,
-    nf::Field<55, nf::FieldKind::string>,
-    nf::Field<54, nf::FieldKind::character>,
-    nf::Field<60, nf::FieldKind::string>,
-    nf::Field<38, nf::FieldKind::decimal>,
-    nf::Field<40, nf::FieldKind::character>,
-    nf::Field<44, nf::FieldKind::decimal>,
-    nf::Field<453, nf::FieldKind::signed_integer>>;
-
-using PartyEntryShape = nf::Fields<
-    nf::Field<448, nf::FieldKind::string>,
-    nf::Field<447, nf::FieldKind::character>,
-    nf::Field<452, nf::FieldKind::signed_integer>>;
-
-using PartyEntryFixed = nf::FixedShapeMessage<"__entry__", PartyEntryShape, 64, fix::NoPartyIDsGroupEntryPolicy>;
-using PartyGroupFixed = nf::GroupBuilder<453, 448, PartyEntryFixed, 4>;
-
-struct ReusablePartyOrder {
-    using schema_type = fix::Schema;
-    fix::NewOrderSingleFixed<OrderShape, 128> body;
-    PartyGroupFixed parties;
-    mutable std::array<nf::detail::RepeatingGroupView, 1> group_views{};
-
-    [[nodiscard]] nf::Status populate(std::string_view cl_ord_id) noexcept {
-        body.reset();
-        parties.reset();
-        if (const auto s = body.cl_ord_id(cl_ord_id); !s.ok()) return s;
-        if (const auto s = body.symbol("AAPL"); !s.ok()) return s;
-        if (const auto s = body.side('1'); !s.ok()) return s;
-        if (const auto s = body.transact_time("20261123-00:00:00.000"); !s.ok()) return s;
-        if (const auto s = body.order_qty(nf::Decimal{100, 0}); !s.ok()) return s;
-        if (const auto s = body.ord_type('2'); !s.ok()) return s;
-        if (const auto s = body.price(nf::Decimal{18525, 2}); !s.ok()) return s;
-
-        PartyEntryFixed entry;
-        if (const auto s = entry.set<448>("CLIENT1"); !s.ok()) return s;
-        if (const auto s = entry.set<447>('D'); !s.ok()) return s;
-        if (const auto s = entry.set<452>(std::int64_t{1}); !s.ok()) return s;
-        if (const auto s = parties.add(std::move(entry)); !s.ok()) return s;
-        return body.template set<453>(static_cast<std::int64_t>(parties.size()));
-    }
-
-    [[nodiscard]] nf::detail::MessageView view() const noexcept {
-        auto v = body.view();
-        if (!v.status.ok()) return v;
-        if (!parties.status().ok()) { v.status = parties.status(); return v; }
-        group_views[0] = parties.view();
-        v.groups = group_views.data();
-        v.group_count = 1;
-        return v;
-    }
+constexpr auto write_order = [](auto& w) {
+    w.cl_ord_id("ORD-000001").symbol("AAPL").side('1').transact_time("20261123-00:00:00.000")
+     .order_qty(nf::Decimal{100, 0}).ord_type('2').price(nf::Decimal{18525, 2})
+     .no_party_i_ds(1, [](auto& g) {
+         g.entry().party_id("CLIENT1").party_id_source('D').party_role(1);
+     });
 };
 
 struct LatencyStats {
@@ -245,12 +198,10 @@ bool run_pre_tcp_acceptor(std::size_t warmup, std::size_t samples, LatencyStats&
         }
     }
 
-    ReusablePartyOrder order;
-    if (!order.populate("ORD-000001").ok()) { std::filesystem::remove_all(dir); return false; }
 
     auto encode_next_order = [&]() -> std::size_t {
         nf::SessionHeader h{"BUY", "SELL", in_seq++, wt};
-        auto enc = nf::encode_fix44(order.view(), h, order_wire);
+        auto enc = nf::encode_fix44_stream<fix::NewOrderSingle>(h, order_wire, write_order);
         return enc.ok() ? enc.value() : 0;
     };
 
@@ -432,12 +383,10 @@ bool run_tcp_client_session(std::uint16_t port, std::string sender_comp, std::si
         if (!tcp_recv_frame(fd, rx, head, tail, fv)) { ::close(fd); return false; }
     }
 
-    ReusablePartyOrder order;
-    if (!order.populate("ORD-000001").ok()) { ::close(fd); return false; }
 
     for (std::size_t i = 0; i < warmup; ++i) {
         nf::SessionHeader h{sender_comp, "SELL", seq++, wt};
-        auto enc = nf::encode_fix44(order.view(), h, tx);
+        auto enc = nf::encode_fix44_stream<fix::NewOrderSingle>(h, tx, write_order);
         if (!enc.ok() || !tcp_send_all(fd, tx.data(), enc.value())) { ::close(fd); return false; }
         nf::FrameView fv{};
         if (!tcp_recv_frame(fd, rx, head, tail, fv)) { ::close(fd); return false; }
@@ -453,7 +402,7 @@ bool run_tcp_client_session(std::uint16_t port, std::string sender_comp, std::si
 
     for (std::size_t i = 0; i < samples; ++i) {
         nf::SessionHeader h{sender_comp, "SELL", seq++, wt};
-        auto enc = nf::encode_fix44(order.view(), h, tx);
+        auto enc = nf::encode_fix44_stream<fix::NewOrderSingle>(h, tx, write_order);
         if (!enc.ok()) { ::close(fd); return false; }
         const std::uint64_t t0 = now_ns();
         if (!tcp_send_all(fd, tx.data(), enc.value())) { ::close(fd); return false; }

@@ -137,7 +137,7 @@ inline const std::set<std::string_view>& builder_reserved_setters() {
 inline const std::set<std::string_view>& nimblefix_root_symbols() {
     static const std::set<std::string_view> s{
         "Decimal", "ErrorCode", "Field", "FieldKind", "FieldList", "FieldWireType",
-        "Fields", "FixedMessage", "FixedShapeMessage", "FixedString", "FlatMessagePolicy",
+        "FixedString", "FlatMessagePolicy",
         "MessageBuilder", "MessageLimits", "Result", "StaticMessage", "Status",
         "WireRank", "WireType", "appl_ver_id", "detail", "msg_type", "reject_reason",
         "soh", "tag",

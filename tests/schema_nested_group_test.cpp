@@ -1,7 +1,6 @@
 #include <nimblefix/codec.hpp>
 #include <nimblefix/engine.hpp>
 #include <nimblefix/fix44.hpp>
-#include <nimblefix/group.hpp>
 #include <nimblefix/schema.hpp>
 
 #include <array>

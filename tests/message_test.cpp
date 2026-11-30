@@ -110,77 +110,6 @@ void test_fluent_encode() {
     check(too_small[0] == 'Q' && too_small.back() == 'Q', "failed encode leaves output unchanged");
 }
 
-void test_fixed_shape() {
-    using namespace nimblefix;
-    using OrderShape = Fields<
-        Field<11, FieldKind::string>,
-        Field<55, FieldKind::string>,
-        Field<38, FieldKind::signed_integer>>;
-    FixedMessage<"D", OrderShape, 32> message;
-    std::string transient{"id-1"};
-    check(message.set<11>(transient).ok(), "fixed field accepts string");
-    transient.assign("changed");
-    check(message.set<55>("IBM=US").ok(), "fixed shape allows equals in value");
-
-    constexpr auto view = FixedMessage<"D", OrderShape, 32>::slot_count;
-    static_assert(view == 3);
-    static_assert(FixedMessage<"D", OrderShape, 32>::slot_storage_bytes == 3 * sizeof(detail::SlotValue));
-    const auto message_view = message.view();
-    check(message_view.field_count == 3, "fixed layout holds only its declared slots");
-    check(detail::is_present(message_view, 0) && detail::is_present(message_view, 1), "presence tracks filled slots");
-    check(!detail::is_present(message_view, 2), "optional slot remains absent");
-
-    std::array<char, 256> output{};
-    const auto encoded = encode_fix44(message, SessionHeader{"BUY", "SELL", 1, "20261026-12:30:45"}, output);
-    check(encoded.ok(), "fixed shape encodes");
-    if (encoded.ok()) {
-        const auto frame = as_view(output, encoded.value());
-        check(frame.find("11=id-1\x01") != std::string_view::npos, "fixed field owns source text");
-        check(frame.find("55=IBM=US\x01") != std::string_view::npos, "fixed shape emits optional fields in plan order");
-        check(frame.find("38=") == std::string_view::npos, "unset fixed slot is omitted");
-    }
-
-    using TinyShape = Fields<Field<58, FieldKind::string>>;
-    FixedMessage<"D", TinyShape, 2> tiny;
-    check(tiny.set<58>("too long").code == ErrorCode::capacity_exceeded, "fixed arena is bounded");
-    check(!tiny.status().ok(), "fixed shape keeps first error sticky");
-
-    FixedMessage<"D", TinyShape, 1> reusable;
-    check(reusable.set<58>("x").ok(), "fixed string fits its arena");
-    check(reusable.set<58>("y").ok(), "fixed string assignment reuses its slot storage");
-    reusable.reset();
-    check(reusable.status().ok(), "fixed shape reset clears its sticky status");
-    check(!detail::is_present(reusable.view(), 0), "fixed shape reset clears presence");
-    check(reusable.view().value_byte_count == 0, "fixed shape reset clears used arena length");
-
-    using TwoStrings = Fields<Field<11, FieldKind::string>, Field<55, FieldKind::string>>;
-    FixedMessage<"D", TwoStrings, 5> compacted;
-    check(compacted.set<11>("ab").ok() && compacted.set<55>("cd").ok(),
-        "fixed strings initially share one bounded arena");
-    check(compacted.set<11>("abc").ok(), "fixed growth reclaims the next string's shifted space");
-    const auto compacted_view = compacted.view();
-    check(compacted_view.value_byte_count == 5, "fixed replacement stores only current string bytes");
-    check(std::string_view{compacted_view.value_bytes + compacted_view.slots[0].offset,
-        compacted_view.slots[0].size} == "abc", "fixed growth updates the replaced field");
-    check(std::string_view{compacted_view.value_bytes + compacted_view.slots[1].offset,
-        compacted_view.slots[1].size} == "cd", "fixed growth shifts later strings safely");
-    check(compacted.set<55>("z").ok() && compacted.set<11>("a").ok(),
-        "fixed shrinking updates compact the arena");
-    check(compacted.view().value_byte_count == 2, "fixed shrink releases prior arena bytes");
-    check(compacted.set<55>("wxyz").ok(), "fixed growth can reuse bytes released by shrink");
-
-    FixedMessage<"D", TwoStrings, 8> aliased_growth;
-    check(aliased_growth.set<11>("a").ok() && aliased_growth.set<55>("long").ok(),
-        "fixed alias setup fits the bounded arena");
-    const auto alias_view = aliased_growth.view();
-    const std::string_view later_value{alias_view.value_bytes + alias_view.slots[1].offset,
-        alias_view.slots[1].size};
-    check(aliased_growth.set<11>(later_value).ok(), "fixed growth remaps an aliased later value");
-    const auto alias_after = aliased_growth.view();
-    check(std::string_view{alias_after.value_bytes + alias_after.slots[0].offset,
-        alias_after.slots[0].size} == "long", "fixed alias survives arena shifting");
-}
-
 void test_fluent_limits_and_delimiters() {
     using namespace nimblefix;
     auto too_many = message<"D">(MessageLimits{1, 4}).set<11>("id").set<55>("IBM");
@@ -264,7 +193,6 @@ void test_optional_and_sso() {
 int main() {
     test_decimal();
     test_fluent_encode();
-    test_fixed_shape();
     test_fluent_limits_and_delimiters();
     test_optional_and_sso();
     return failures == 0 ? 0 : 1;

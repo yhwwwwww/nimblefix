@@ -46,26 +46,6 @@ struct TempDir {
     ~TempDir() { std::filesystem::remove_all(path); }
 };
 
-using OrderShape = nf::Fields<
-    nf::Field<11, nf::FieldKind::string>,
-    nf::Field<55, nf::FieldKind::string>,
-    nf::Field<54, nf::FieldKind::character>,
-    nf::Field<60, nf::FieldKind::string>,
-    nf::Field<38, nf::FieldKind::decimal>,
-    nf::Field<40, nf::FieldKind::character>>;
-
-using ErShape = nf::Fields<
-    nf::Field<37, nf::FieldKind::string>,
-    nf::Field<17, nf::FieldKind::string>,
-    nf::Field<11, nf::FieldKind::string>,
-    nf::Field<150, nf::FieldKind::character>,
-    nf::Field<39, nf::FieldKind::character>,
-    nf::Field<55, nf::FieldKind::string>,
-    nf::Field<54, nf::FieldKind::character>,
-    nf::Field<151, nf::FieldKind::decimal>,
-    nf::Field<14, nf::FieldKind::decimal>,
-    nf::Field<6, nf::FieldKind::decimal>>;
-
 struct TlsFixPeer {
     int listen_fd{-1};
     std::uint16_t port{};
@@ -165,18 +145,6 @@ struct TlsFixPeer {
         std::array<nf::FieldView, 64> fields{};
         constexpr std::string_view wt{"20261123-00:00:00.000"};
 
-        fix::ExecutionReportFixed<ErShape, 128> er;
-        (void)er.order_id("ORD-TLS");
-        (void)er.exec_id("EX-TLS");
-        (void)er.cl_ord_id("TLS-1");
-        (void)er.exec_type('0');
-        (void)er.ord_status('0');
-        (void)er.symbol("AAPL");
-        (void)er.side('1');
-        (void)er.leaves_qty(nf::Decimal{100, 0});
-        (void)er.cum_qty(nf::Decimal{0, 0});
-        (void)er.avg_px(nf::Decimal{0, 0});
-
         while (!stop.load(std::memory_order_acquire)) {
             if (tail == rx.size()) {
                 const std::size_t rem = tail - head;
@@ -211,8 +179,14 @@ struct TlsFixPeer {
                     if (r.ok()) out_n = r.value();
                 } else if (mt.value().value == "D") {
                     orders_received.fetch_add(1, std::memory_order_relaxed);
-                    if (const auto cid = msg.find_unique(11); cid.ok()) (void)er.cl_ord_id(cid.value().value);
-                    auto r = nf::encode_fix(er, h, tx_buf);
+                    const auto cid = msg.find_unique(11);
+                    auto r = nf::encode_fix44_stream<fix::ExecutionReport>(h, tx_buf, [&](auto& w) {
+                        w.order_id("ORD-TLS").exec_id("EX-TLS")
+                         .cl_ord_id(cid.ok() ? cid.value().value : std::string_view{"TLS-1"})
+                         .exec_type('0').ord_status('0').symbol("AAPL").side('1')
+                         .leaves_qty(nf::Decimal{100, 0}).cum_qty(nf::Decimal{0, 0})
+                         .avg_px(nf::Decimal{0, 0});
+                    });
                     if (r.ok()) out_n = r.value();
                 } else if (mt.value().value == "5") {
                     auto l = nf::message<"5">();
@@ -331,17 +305,17 @@ int main(int argc, char** argv) {
             CHECK(wait_active(init));
             CHECK(init.transport().handshake_complete());
 
-            fix::NewOrderSingleFixed<OrderShape, 128> order;
-            (void)order.symbol("AAPL");
-            (void)order.side('1');
-            (void)order.transact_time("20261123-00:00:00.000");
-            (void)order.order_qty(nf::Decimal{100, 0});
-            (void)order.ord_type('1');
+            std::string_view order_id;
+            const auto write_order = [&](auto& w) {
+                w.cl_ord_id(order_id).symbol("AAPL").side('1')
+                 .transact_time("20261123-00:00:00.000")
+                 .order_qty(nf::Decimal{100, 0}).ord_type('1');
+            };
 
             for (int i = 1; i <= 25; ++i) {
                 const std::string id = "TLS-ORD-" + std::to_string(i);
-                CHECK(order.cl_ord_id(id).ok());
-                const auto seq = init.send(order);
+                order_id = id;
+                const auto seq = init.send_stream<fix::NewOrderSingle>(write_order);
                 CHECK(seq.ok());
                 const auto target = init.handler().received + 1;
                 const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
@@ -359,8 +333,8 @@ int main(int argc, char** argv) {
             CHECK(wait_active(init));
             CHECK(peer.accepted_connections.load() == 2);
 
-            CHECK(order.cl_ord_id("TLS-RECONN-1").ok());
-            CHECK(init.send(order).ok());
+            order_id = "TLS-RECONN-1";
+            CHECK(init.send_stream<fix::NewOrderSingle>(write_order).ok());
             const auto target2 = init.handler().received + 1;
             const auto deadline2 = std::chrono::steady_clock::now() + std::chrono::seconds(2);
             while (init.handler().received < target2 && std::chrono::steady_clock::now() < deadline2) {
@@ -380,12 +354,12 @@ int main(int argc, char** argv) {
 
         // 2. Full process-restart recovery over TLS with sequence continuity!
         {
-            fix::NewOrderSingleFixed<OrderShape, 128> order;
-            (void)order.symbol("AAPL");
-            (void)order.side('1');
-            (void)order.transact_time("20261123-00:00:00.000");
-            (void)order.order_qty(nf::Decimal{100, 0});
-            (void)order.ord_type('1');
+            std::string_view order_id;
+            const auto write_order = [&](auto& w) {
+                w.cl_ord_id(order_id).symbol("AAPL").side('1')
+                 .transact_time("20261123-00:00:00.000")
+                 .order_qty(nf::Decimal{100, 0}).ord_type('1');
+            };
 
             auto t2 = nf::DirectTlsTransport::create(client_tls);
             CHECK(t2.ok());
@@ -397,8 +371,8 @@ int main(int argc, char** argv) {
             CHECK(init2.next_inbound_seq() >= saved_in);
             CHECK(init2.connect().ok());
             CHECK(wait_active(init2));
-            CHECK(order.cl_ord_id("TLS-RESTART-1").ok());
-            CHECK(init2.send(order).ok());
+            order_id = "TLS-RESTART-1";
+            CHECK(init2.send_stream<fix::NewOrderSingle>(write_order).ok());
             const auto d3 = std::chrono::steady_clock::now() + std::chrono::seconds(2);
             while (init2.handler().received < 1 && std::chrono::steady_clock::now() < d3) {
                 CHECK(init2.poll_once().ok());

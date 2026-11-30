@@ -391,7 +391,6 @@ std::string render_header(const Schema& schema,
     emit("#include <type_traits>");
     emit("#include <utility>");
     emit("#include <nimblefix/message.hpp>");
-    emit("#include <nimblefix/group.hpp>");
     emit("#include <nimblefix/schema.hpp>");
     emit("#include <nimblefix/stream_encoder.hpp>");
     emit("");
@@ -1653,10 +1652,7 @@ std::string render_header(const Schema& schema,
             emit("struct WireRank<" + policy + ", " + std::to_string(f.number) + "> : std::integral_constant<std::size_t, " + std::to_string(rank) + "> {};");
             emit("template<>");
             emit("struct FieldWireType<" + policy + ", " + std::to_string(f.number) + "> : std::integral_constant<WireType, WireType::" + fix_wire_types().at(f.field_type) + "> {};");
-            if (m.kind == "group") {
-                emit("template<>");
-                emit("struct GroupCountTag<" + policy + ", " + std::to_string(f.number) + "> : std::true_type {};");
-            } else if (field_needs_policy_check(f)) {
+            if (m.kind != "group" && field_needs_policy_check(f)) {
                 emit("template<>");
                 emit("struct FieldNeedsPolicyCheck<" + policy + ", " + std::to_string(f.number) + "> : std::true_type {};");
             }
@@ -1920,12 +1916,11 @@ std::string render_header(const Schema& schema,
         emit("");
     }
 
-    // Messages: View, Fixed, StreamWriter, Message tag struct
+    // Messages: View, StreamWriter, Message tag struct
     for (std::size_t idx = 0; idx < messages.size(); ++idx) {
         const MessageDef* msg = messages[idx];
         const std::string& name = msg->name;
         const std::string policy = name + "Policy";
-        const std::string fixed_name = name + "Fixed";
         const std::string writer_name = name + "StreamWriter";
         const auto& mm = schema.expanded_messages.at(name);
 
@@ -1951,22 +1946,6 @@ std::string render_header(const Schema& schema,
         emit("};");
         emit("");
 
-        emit("template<class Shape, std::size_t ByteCapacity = 512>");
-        emit("class " + fixed_name + " : public ::nimblefix::FixedShapeMessage<" + cpp_string(msg->msg_type) + ", Shape, ByteCapacity, " + policy + "> {");
-        emit("    using Base = ::nimblefix::FixedShapeMessage<" + cpp_string(msg->msg_type) + ", Shape, ByteCapacity, " + policy + ">;");
-        emit("public:");
-        emit("    using Base::Base;");
-        for (const auto& m : mm) {
-            if (m.kind != "field") continue;
-            const auto& f = schema.fields_by_name.at(m.field_name);
-            emit("    template<class V>");
-            emit("    [[nodiscard]] ::nimblefix::Status " + snake_case(f.name) + "(V&& value) noexcept {");
-            emit("        return this->template set<" + std::to_string(f.number) + ">(std::forward<V>(value));");
-            emit("    }");
-        }
-        emit("};");
-        emit("");
-
         emit("class " + writer_name + " {");
         emit("public:");
         emit("    using schema_type = Schema;");
@@ -1983,10 +1962,6 @@ std::string render_header(const Schema& schema,
         emit("    using policy_type = " + policy + ";");
         emit("    using stream_writer_type = " + writer_name + ";");
         emit("    using Writer = " + writer_name + ";");
-        emit("    template<class Shape, std::size_t ByteCapacity = 512>");
-        emit("    using fixed_type = " + fixed_name + "<Shape, ByteCapacity>;");
-        emit("    template<std::size_t ByteCapacity, class... FieldSpecs>");
-        emit("    using Fixed = " + fixed_name + "<::nimblefix::Fields<FieldSpecs...>, ByteCapacity>;");
         emit("    static constexpr std::string_view msg_type = " + cpp_string(msg->msg_type) + ";");
         emit("    inline static constexpr const MessageDescriptor& descriptor = messages[" + std::to_string(idx) + "];");
         emit("};");
@@ -2012,10 +1987,7 @@ std::string render_header(const Schema& schema,
             emit("struct WireRank<" + policy + ", " + std::to_string(f.number) + "> : std::integral_constant<std::size_t, " + std::to_string(rank) + "> {};");
             emit("template<>");
             emit("struct FieldWireType<" + policy + ", " + std::to_string(f.number) + "> : std::integral_constant<WireType, WireType::" + fix_wire_types().at(f.field_type) + "> {};");
-            if (m.kind == "group") {
-                emit("template<>");
-                emit("struct GroupCountTag<" + policy + ", " + std::to_string(f.number) + "> : std::true_type {};");
-            } else if (field_needs_policy_check(f)) {
+            if (m.kind != "group" && field_needs_policy_check(f)) {
                 emit("template<>");
                 emit("struct FieldNeedsPolicyCheck<" + policy + ", " + std::to_string(f.number) + "> : std::true_type {};");
             }

@@ -3,7 +3,6 @@
 #include <nimblefix/direct_queue.hpp>
 #include <nimblefix/engine.hpp>
 #include <nimblefix/fix44.hpp>
-#include <nimblefix/group.hpp>
 #include <nimblefix/message.hpp>
 
 #include <quickfix/Application.h>
@@ -224,90 +223,21 @@ bool send_all(int fd, std::string_view bytes) noexcept {
 //                        + NoPartyIDs (453)=1 repeating group (448, 447, 452)
 //   ExecutionReport (35=8): 11 business fields (37, 11, 17, 150, 39, 54, 38, 151, 14, 6, 55)
 // ============================================================================
-constexpr std::string_view kFixedUtc{"20261123-00:00:00.000"};
+constexpr std::string_view kBenchmarkUtc{"20261123-00:00:00.000"};
 
-using OrderShape = nf::Fields<
-    nf::Field<11, nf::FieldKind::string>,
-    nf::Field<55, nf::FieldKind::string>,
-    nf::Field<54, nf::FieldKind::character>,
-    nf::Field<60, nf::FieldKind::string>,
-    nf::Field<38, nf::FieldKind::decimal>,
-    nf::Field<40, nf::FieldKind::character>,
-    nf::Field<44, nf::FieldKind::decimal>,
-    nf::Field<453, nf::FieldKind::signed_integer>>;
+void write_order(auto& w, std::string_view cl_ord_id, std::string_view transact_time) noexcept {
+    w.cl_ord_id(cl_ord_id).symbol("AAPL").side('1').transact_time(transact_time)
+     .order_qty(nf::Decimal{100, 0}).ord_type('2').price(nf::Decimal{18525, 2})
+     .no_party_i_ds(1, [](auto& g) {
+         g.entry().party_id("CLIENT1").party_id_source('D').party_role(1);
+     });
+}
 
-using PartyEntryShape = nf::Fields<
-    nf::Field<448, nf::FieldKind::string>,
-    nf::Field<447, nf::FieldKind::character>,
-    nf::Field<452, nf::FieldKind::signed_integer>>;
-
-using PartyEntryFixed = nf::FixedShapeMessage<"__entry__", PartyEntryShape, 64, fix::NoPartyIDsGroupEntryPolicy>;
-using PartyGroupFixed = nf::GroupBuilder<453, 448, PartyEntryFixed, 4>;
-
-struct ReusablePartyOrder {
-    using schema_type = fix::Schema;
-    fix::NewOrderSingleFixed<OrderShape, 128> body;
-    PartyGroupFixed parties;
-    mutable std::array<nf::detail::RepeatingGroupView, 1> group_views{};
-
-    [[nodiscard]] nf::Status populate(std::string_view cl_ord_id,
-                                      std::string_view transact_time = kFixedUtc) noexcept {
-        body.reset();
-        parties.reset();
-        if (const auto s = body.cl_ord_id(cl_ord_id); !s.ok()) return s;
-        if (const auto s = body.symbol("AAPL"); !s.ok()) return s;
-        if (const auto s = body.side('1'); !s.ok()) return s;
-        if (const auto s = body.transact_time(transact_time); !s.ok()) return s;
-        if (const auto s = body.order_qty(nf::Decimal{100, 0}); !s.ok()) return s;
-        if (const auto s = body.ord_type('2'); !s.ok()) return s;
-        if (const auto s = body.price(nf::Decimal{18525, 2}); !s.ok()) return s;
-
-        PartyEntryFixed entry;
-        if (const auto s = entry.set<448>("CLIENT1"); !s.ok()) return s;
-        if (const auto s = entry.set<447>('D'); !s.ok()) return s;
-        if (const auto s = entry.set<452>(std::int64_t{1}); !s.ok()) return s;
-        if (const auto s = parties.add(std::move(entry)); !s.ok()) return s;
-        return body.template set<453>(static_cast<std::int64_t>(parties.size()));
-    }
-
-    [[nodiscard]] nf::detail::MessageView view() const noexcept {
-        auto v = body.view();
-        if (!v.status.ok()) return v;
-        if (!parties.status().ok()) { v.status = parties.status(); return v; }
-        group_views[0] = parties.view();
-        v.groups = group_views.data();
-        v.group_count = 1;
-        return v;
-    }
-};
-
-using ErShape = nf::Fields<
-    nf::Field<37, nf::FieldKind::string>,
-    nf::Field<11, nf::FieldKind::string>,
-    nf::Field<17, nf::FieldKind::string>,
-    nf::Field<150, nf::FieldKind::character>,
-    nf::Field<39, nf::FieldKind::character>,
-    nf::Field<54, nf::FieldKind::character>,
-    nf::Field<38, nf::FieldKind::decimal>,
-    nf::Field<151, nf::FieldKind::decimal>,
-    nf::Field<14, nf::FieldKind::decimal>,
-    nf::Field<6, nf::FieldKind::decimal>,
-    nf::Field<55, nf::FieldKind::string>>;
-
-inline nf::Status populate_nf_er(fix::ExecutionReportFixed<ErShape, 128>& er,
-                                 std::string_view cl_ord_id) noexcept {
-    er.reset();
-    if (const auto s = er.order_id("ORDER-1"); !s.ok()) return s;
-    if (const auto s = er.cl_ord_id(cl_ord_id); !s.ok()) return s;
-    if (const auto s = er.exec_id("EXEC-1"); !s.ok()) return s;
-    if (const auto s = er.exec_type('0'); !s.ok()) return s;
-    if (const auto s = er.ord_status('0'); !s.ok()) return s;
-    if (const auto s = er.side('1'); !s.ok()) return s;
-    if (const auto s = er.order_qty(nf::Decimal{100, 0}); !s.ok()) return s;
-    if (const auto s = er.leaves_qty(nf::Decimal{100, 0}); !s.ok()) return s;
-    if (const auto s = er.cum_qty(nf::Decimal{0, 0}); !s.ok()) return s;
-    if (const auto s = er.avg_px(nf::Decimal{0, 0}); !s.ok()) return s;
-    return er.symbol("AAPL");
+void write_exec_report(auto& w, std::string_view cl_ord_id) noexcept {
+    w.order_id("ORDER-1").cl_ord_id(cl_ord_id).exec_id("EXEC-1")
+     .exec_type('0').ord_status('0').side('1').order_qty(nf::Decimal{100, 0})
+     .leaves_qty(nf::Decimal{100, 0}).cum_qty(nf::Decimal{0, 0})
+     .avg_px(nf::Decimal{0, 0}).symbol("AAPL");
 }
 
 inline FIX44::NewOrderSingle build_qf_order(std::string_view cl_ord_id,
@@ -416,7 +346,6 @@ private:
         char chunk[65536];
         std::array<nf::FieldView, 128> fields{};
         std::array<char, 2048> tx_buf{};
-        fix::ExecutionReportFixed<ErShape, 128> er;
         std::uint64_t out_seq = 1;
         const std::string session_utc = current_utc_timestamp();
 
@@ -469,11 +398,10 @@ private:
 
                     if (echo_er_) {
                         const auto cid = f11.ok() ? f11.value().value : std::string_view{"ORD-0"};
-                        if (populate_nf_er(er, cid).ok()) {
-                            const auto enc = nf::encode_fix44(
-                                er, nf::SessionHeader{"SELL", "BUY", out_seq++, session_utc}, tx_buf);
-                            if (enc.ok()) (void)send_all(fd, {tx_buf.data(), enc.value()});
-                        }
+                        const auto enc = nf::encode_fix44_stream<fix::ExecutionReport>(
+                            nf::SessionHeader{"SELL", "BUY", out_seq++, session_utc}, tx_buf,
+                            [&](auto& w) { write_exec_report(w, cid); });
+                        if (enc.ok()) (void)send_all(fd, {tx_buf.data(), enc.value()});
                     }
                 }
             }
@@ -513,10 +441,10 @@ bool run_suite1_encode(std::size_t warmup, std::size_t samples,
 
     // Cross-validation gate before timing: verify mutual wire interoperability.
     {
-        ReusablePartyOrder nf_order;
-        if (!nf_order.populate("VERIFY-1").ok()) return false;
         std::array<char, 1024> wire{};
-        const auto enc = nf::encode_fix44(nf_order.view(), nf::SessionHeader{"BUY", "SELL", 2, kFixedUtc}, wire);
+        const auto enc = nf::encode_fix44_stream<fix::NewOrderSingle>(
+            nf::SessionHeader{"BUY", "SELL", 2, kBenchmarkUtc}, wire,
+            [](auto& w) { write_order(w, "VERIFY-1", kBenchmarkUtc); });
         if (!enc.ok()) { std::cerr << "NimbleFIX verify encode failed\n"; return false; }
         const std::string nf_bytes(wire.data(), enc.value());
         FIX::Message qf_parsed(nf_bytes, dict, true);
@@ -541,39 +469,7 @@ bool run_suite1_encode(std::size_t warmup, std::size_t samples,
 
     volatile std::uint64_t sink = 0;
 
-    // 1A. NimbleFIX Fixed (zero-alloc)
-    Stats nf_fixed{};
-    {
-        ReusablePartyOrder order;
-        std::array<char, 1024> wire{};
-        char id_buf[32];
-        for (std::size_t i = 0; i < warmup; ++i) {
-            const auto cid = format_ord_id(id_buf, sizeof(id_buf), i);
-            (void)order.populate(cid);
-            const auto r = nf::encode_fix44(order.view(), nf::SessionHeader{"BUY", "SELL", i + 2, kFixedUtc}, wire);
-            if (!r.ok()) return false;
-            sink += static_cast<unsigned char>(wire[r.value() - 1]);
-        }
-        std::vector<std::uint64_t> lats;
-        lats.reserve(samples);
-        g_alloc_calls.store(0, std::memory_order_relaxed);
-        g_track_alloc.store(true, std::memory_order_release);
-        for (std::size_t i = 0; i < samples; ++i) {
-            const auto cid = format_ord_id(id_buf, sizeof(id_buf), i);
-            const nf::SessionHeader hdr{"BUY", "SELL", i + 2, kFixedUtc};
-            const std::uint64_t t0 = now_ns();
-            (void)order.populate(cid);
-            const auto r = nf::encode_fix44(order.view(), hdr, wire);
-            const std::uint64_t t1 = now_ns();
-            if (!r.ok()) { g_track_alloc.store(false); return false; }
-            sink += static_cast<unsigned char>(wire[r.value() - 1]);
-            lats.push_back(t1 - t0);
-        }
-        g_track_alloc.store(false, std::memory_order_release);
-        nf_fixed = compute_stats(std::move(lats), g_alloc_calls.load());
-    }
-
-    // 1B. NimbleFIX StreamWriter (0-alloc, zero intermediate objects, dynamic groups/if)
+    // 1A. NimbleFIX StreamWriter (0-alloc, zero intermediate objects, dynamic groups/if)
     Stats nf_stream{};
     {
         std::array<char, 1024> wire{};
@@ -581,8 +477,8 @@ bool run_suite1_encode(std::size_t warmup, std::size_t samples,
         auto run_one = [&](std::size_t i) -> std::size_t {
             const auto cid = format_ord_id(id_buf, sizeof(id_buf), i);
             const auto r = nf::encode_fix44_stream<fix::NewOrderSingle>(
-                nf::SessionHeader{"BUY", "SELL", i + 2, kFixedUtc}, wire, [&](auto& w) {
-                    w.cl_ord_id(cid).symbol("AAPL").side('1').transact_time(kFixedUtc)
+                nf::SessionHeader{"BUY", "SELL", i + 2, kBenchmarkUtc}, wire, [&](auto& w) {
+                    w.cl_ord_id(cid).symbol("AAPL").side('1').transact_time(kBenchmarkUtc)
                      .order_qty(nf::Decimal{100, 0}).ord_type('2').price(nf::Decimal{18525, 2})
                      .no_party_i_ds(1, [](auto& g) {
                          g.entry().party_id("CLIENT1").party_id_source('D').party_role(1);
@@ -607,7 +503,7 @@ bool run_suite1_encode(std::size_t warmup, std::size_t samples,
         nf_stream = compute_stats(std::move(lats), g_alloc_calls.load());
     }
 
-    // 1C. QuickFIX FIX44::NewOrderSingle + NoPartyIDs + toString()
+    // 1B. QuickFIX FIX44::NewOrderSingle + NoPartyIDs + toString()
     Stats qf_stats{};
     {
         std::string wire;
@@ -646,7 +542,6 @@ bool run_suite1_encode(std::size_t warmup, std::size_t samples,
 
     (void)static_cast<std::uint64_t>(sink);
     print_row_ns("NimbleFIX StreamWriter + PartyGroup (0-alloc)", nf_stream, &qf_stats);
-    print_row_ns("NimbleFIX Fixed + PartyGroup (0-alloc)", nf_fixed, &qf_stats);
     print_row_ns("QuickFIX FIX44::NewOrderSingle::toString", qf_stats);
     return true;
 }
@@ -894,7 +789,7 @@ bool run_nf_direct_initiator_rtt(std::size_t warmup, std::size_t samples, Stats&
     char id_buf[32];
     auto write_order = [&](std::string_view cid) noexcept {
         return [cid](auto& w) noexcept {
-            w.cl_ord_id(cid).symbol("AAPL").side('1').transact_time(kFixedUtc)
+            w.cl_ord_id(cid).symbol("AAPL").side('1').transact_time(kBenchmarkUtc)
              .order_qty(nf::Decimal{100, 0}).ord_type('2').price(nf::Decimal{18525, 2})
              .no_party_i_ds(1, [](auto& g) noexcept {
                  g.entry().party_id("CLIENT1").party_id_source('D').party_role(1);
@@ -993,14 +888,12 @@ bool run_nf_engine_initiator_rtt(nf::IoBackendConfig backend_cfg,
         std::this_thread::sleep_for(std::chrono::microseconds(100));
     }
 
-    ReusablePartyOrder order;
     char id_buf[32];
     for (std::size_t i = 0; i < warmup; ++i) {
         const auto cid = format_ord_id(id_buf, sizeof(id_buf), i);
         const auto target = received.load(std::memory_order_acquire) + 1;
-        if (!order.populate(cid).ok()) { engine.request_stop(); io_thr.join(); return false; }
         const auto deadline = now_ns() + 5'000'000'000ULL;
-        while (!lane.send(order).ok()) {
+        while (!lane.send_stream<fix::NewOrderSingle>([&](auto& w) { write_order(w, cid, kBenchmarkUtc); }).ok()) {
             if (now_ns() > deadline) { engine.request_stop(); io_thr.join(); return false; }
         }
         while (received.load(std::memory_order_acquire) < target) {
@@ -1021,8 +914,7 @@ bool run_nf_engine_initiator_rtt(nf::IoBackendConfig backend_cfg,
         g_track_alloc.store(true, std::memory_order_release);
         const std::uint64_t t0 = now_ns();
         const std::uint64_t deadline = t0 + 10'000'000'000ULL;
-        if (!order.populate(cid).ok()) { g_track_alloc.store(false); engine.request_stop(); io_thr.join(); return false; }
-        while (!lane.send(order).ok()) {
+        while (!lane.send_stream<fix::NewOrderSingle>([&](auto& w) { write_order(w, cid, kBenchmarkUtc); }).ok()) {
             if (now_ns() > deadline) { g_track_alloc.store(false); engine.request_stop(); io_thr.join(); return false; }
         }
         while (received.load(std::memory_order_acquire) < target) {
@@ -1252,13 +1144,13 @@ bool drive_acceptor_client(std::uint16_t port, std::size_t warmup, std::size_t s
     }
 
     // Pre-encode frames outside client timing so client overhead is minimal & identical.
-    ReusablePartyOrder order;
     char id_buf[32];
 
     for (std::size_t i = 0; i < warmup; ++i) {
         const auto cid = format_ord_id(id_buf, sizeof(id_buf), i);
-        if (!order.populate(cid, session_utc).ok()) { ::close(fd); return false; }
-        const auto enc = nf::encode_fix44(order.view(), nf::SessionHeader{"BUY", "SELL", out_seq++, session_utc}, tx_buf);
+        const auto enc = nf::encode_fix44_stream<fix::NewOrderSingle>(
+            nf::SessionHeader{"BUY", "SELL", out_seq++, session_utc}, tx_buf,
+            [&](auto& w) { write_order(w, cid, session_utc); });
         if (!enc.ok() || !send_all(fd, {tx_buf.data(), enc.value()})) { ::close(fd); return false; }
         std::string_view mt, er_cid;
         if (!recv_frame(mt, er_cid) || mt != "8" || er_cid != cid) { ::close(fd); return false; }
@@ -1270,8 +1162,9 @@ bool drive_acceptor_client(std::uint16_t port, std::size_t warmup, std::size_t s
     const std::uint64_t wall0 = now_ns();
     for (std::size_t i = 0; i < samples; ++i) {
         const auto cid = format_ord_id(id_buf, sizeof(id_buf), warmup + i);
-        if (!order.populate(cid, session_utc).ok()) { ::close(fd); return false; }
-        const auto enc = nf::encode_fix44(order.view(), nf::SessionHeader{"BUY", "SELL", out_seq++, session_utc}, tx_buf);
+        const auto enc = nf::encode_fix44_stream<fix::NewOrderSingle>(
+            nf::SessionHeader{"BUY", "SELL", out_seq++, session_utc}, tx_buf,
+            [&](auto& w) { write_order(w, cid, session_utc); });
         if (!enc.ok()) { ::close(fd); return false; }
 
         g_track_alloc.store(true, std::memory_order_release);
@@ -1314,12 +1207,12 @@ bool run_nf_acceptor_rtt(nf::IoBackendConfig backend_cfg,
     if (!created.ok()) return false;
     auto engine = std::move(created).value();
 
-    fix::ExecutionReportFixed<ErShape, 128> er;
     (void)engine.on<fix::NewOrderSingle>([&](nf::SessionContext& ctx, const fix::NewOrderSingleView& order) {
         const auto cid = order.cl_ord_id();
         if (!cid.ok()) return nf::Status{nf::ErrorCode::invalid_value};
-        if (const auto st = populate_nf_er(er, cid.value()); !st.ok()) return st;
-        return ctx.send(er).status();
+        return ctx.send_stream<fix::ExecutionReport>([&](auto& w) {
+            write_exec_report(w, cid.value());
+        }).status();
     });
     if (!engine.add_listener({.name = "main", .endpoint = {"127.0.0.1", 0}}).ok()) return false;
     if (!engine.add_acceptor({
@@ -1447,7 +1340,7 @@ bool run_nf_direct_burst(bool batched, std::size_t warmup_bursts,
             const std::uint64_t t_send = now_ns();
             const auto cid = format_burst_id(id_buf, sizeof(id_buf), t_burst, t_send);
             auto write_order = [cid](auto& w) noexcept {
-                w.cl_ord_id(cid).symbol("AAPL").side('1').transact_time(kFixedUtc)
+                w.cl_ord_id(cid).symbol("AAPL").side('1').transact_time(kBenchmarkUtc)
                  .order_qty(nf::Decimal{100, 0}).ord_type('2').price(nf::Decimal{18525, 2})
                  .no_party_i_ds(1, [](auto& g) noexcept {
                      g.entry().party_id("CLIENT1").party_id_source('D').party_role(1);

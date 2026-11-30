@@ -37,7 +37,6 @@ cmake --build build-cmake --target initiator-burst-bench -j
 | :--- | ---: | ---: | :---: |
 | **流式编码**：`encode_fix44_stream<NewOrderSingle>` + 原生 `if` | **121.0 ns** | **131.0 ns** | **0** |
 | **流式编码**：`encode_fix44_stream<NewOrderSingle>` + `std::optional` | **121.0 ns** | **150.0 ns** | **0** |
-| **固定模板**：`NewOrderSingle::Fixed<128, fix::field::...>` | **211.0 ns** | **250.0 ns** | **0** |
 
 ### 负载 1–4：Initiator 发送模式对比（本机 TCP + FIX 4.4 + mmap 日志）
 
@@ -97,7 +96,6 @@ cmake --build build-cmake --target direct-initiator-bench -j
 | 测量边界 | p50 | p95 | p99 | 吞吐 | 堆分配 |
 | :--- | ---: | ---: | ---: | ---: | :---: |
 | **纯用户编码（`StreamWriter`）**（无会话/日志） | **120.0 ns** | 130.0 ns | **150.0 ns** | **8,384,696 msgs/s** | **0** |
-| **纯用户编码（`Fixed`）**（循环内填充 + 编码，无会话/日志） | 280.0 ns | 310.0 ns | 321.0 ns | 3,528,826 msgs/s | **0** |
 | **Pre-TCP 出站**（`DirectInitiator::send_stream` + mmap 日志） | **220.0 ns** | 301.0 ns | **441.0 ns** | **4,261,906 msgs/s** | **0** |
 | **Pre-TCP 入站**（分帧 + 解析 + 912 字段校验 + 双日志记录 + 回调） | **531.0 ns** | 631.0 ns | **851.0 ns** | **1,813,728 msgs/s** | **0** |
 | **Pre-TCP 往返总计**（纯 FIX 引擎往返总预算） | **751.0 ns** | 933.0 ns | **1,242.0 ns** | **1,272,285 rt/s** | **0** |
@@ -171,7 +169,6 @@ cmake --build build-cmake --target quickfix-parity-bench -j
 | 测试项 | NimbleFIX (p50 / p99 / 堆分配) | QuickFIX 1.16.0 (p50 / p99 / 堆分配) | 加速比 (p50) |
 | :--- | :--- | :--- | ---: |
 | **Suite 1：Codec 编码**（`StreamWriter`） | **151 ns** / **161 ns** / **0.00**（6.22M/s） | 1,302 ns / 1,343 ns / 19.00（765k/s） | **8.62×** |
-| **Suite 1：Codec 编码**（`Fixed`） | **301 ns** / **341 ns** / **0.00**（3.27M/s） | 1,302 ns / 1,343 ns / 19.00（765k/s） | **4.33×** |
 | **Suite 2：解析 + 全量 `FIX44.xml` 严格校验 + 读取** | **311 ns** / **331 ns** / **0.00**（3.15M/s） | 2,394 ns / 2,725 ns / 15.00（411k/s） | **7.70×** |
 | **Suite 3：TCP Initiator Ping-Pong RTT**（`DirectInitiator`） | **8.79 µs** / **13.18 µs** / **0.00**（106k rt/s） | 23.56 µs / 32.44 µs / 35.06（42.4k rt/s） | **2.68×** |
 | **Suite 3：TCP Initiator Ping-Pong RTT**（`Engine busy_poll`） | **10.30 µs** / **17.65 µs** / **0.00**（86.2k rt/s） | 23.56 µs / 32.44 µs / 35.06（42.4k rt/s） | **2.29×** |

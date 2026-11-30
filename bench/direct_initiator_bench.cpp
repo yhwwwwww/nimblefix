@@ -1,6 +1,5 @@
 #include <nimblefix/direct_initiator.hpp>
 #include <nimblefix/fix44.hpp>
-#include <nimblefix/group.hpp>
 #include <nimblefix/message.hpp>
 
 #include <algorithm>
@@ -40,95 +39,13 @@ inline std::uint64_t now_ns() noexcept {
            static_cast<std::uint64_t>(ts.tv_nsec);
 }
 
-// Exact 0.1.0 FIX 4.4 NewOrderSingle parity workload:
-// 7 scalar business fields (incl. Price) + 1 NoPartyIDs (453) repeating group with 3 fields (448, 447, 452).
-using OrderShape = nf::Fields<
-    nf::Field<11, nf::FieldKind::string>,
-    nf::Field<55, nf::FieldKind::string>,
-    nf::Field<54, nf::FieldKind::character>,
-    nf::Field<60, nf::FieldKind::string>,
-    nf::Field<38, nf::FieldKind::decimal>,
-    nf::Field<40, nf::FieldKind::character>,
-    nf::Field<44, nf::FieldKind::decimal>,
-    nf::Field<453, nf::FieldKind::signed_integer>>;
-
-using PartyEntryShape = nf::Fields<
-    nf::Field<448, nf::FieldKind::string>,
-    nf::Field<447, nf::FieldKind::character>,
-    nf::Field<452, nf::FieldKind::signed_integer>>;
-
-using PartyEntryFixed = nf::FixedShapeMessage<"__entry__", PartyEntryShape, 64, fix::NoPartyIDsGroupEntryPolicy>;
-using PartyGroupFixed = nf::GroupBuilder<453, 448, PartyEntryFixed, 4>;
-
-// Zero-allocation reusable NewOrderSingle with attached NoPartyIDs repeating group.
-struct ReusablePartyOrder {
-    using schema_type = fix::Schema;
-    fix::NewOrderSingleFixed<OrderShape, 128> body;
-    PartyGroupFixed parties;
-    mutable std::array<nf::detail::RepeatingGroupView, 1> group_views{};
-
-    [[nodiscard]] nf::Status populate(std::string_view cl_ord_id) noexcept {
-        body.reset();
-        parties.reset();
-        if (const auto s = body.cl_ord_id(cl_ord_id); !s.ok()) return s;
-        if (const auto s = body.symbol("AAPL"); !s.ok()) return s;
-        if (const auto s = body.side('1'); !s.ok()) return s;
-        if (const auto s = body.transact_time("20261123-00:00:00.000"); !s.ok()) return s;
-        if (const auto s = body.order_qty(nf::Decimal{100, 0}); !s.ok()) return s;
-        if (const auto s = body.ord_type('2'); !s.ok()) return s;
-        if (const auto s = body.price(nf::Decimal{18525, 2}); !s.ok()) return s;
-
-        PartyEntryFixed entry;
-        if (const auto s = entry.set<448>("CLIENT1"); !s.ok()) return s;
-        if (const auto s = entry.set<447>('D'); !s.ok()) return s;
-        if (const auto s = entry.set<452>(std::int64_t{1}); !s.ok()) return s;
-        if (const auto s = parties.add(std::move(entry)); !s.ok()) return s;
-        return body.template set<453>(static_cast<std::int64_t>(parties.size()));
-    }
-
-    [[nodiscard]] nf::detail::MessageView view() const noexcept {
-        auto v = body.view();
-        if (!v.status.ok()) return v;
-        if (!parties.status().ok()) {
-            v.status = parties.status();
-            return v;
-        }
-        group_views[0] = parties.view();
-        v.groups = group_views.data();
-        v.group_count = 1;
-        return v;
-    }
+// ExecutionReport fixture, written through the same streaming codec as application sends.
+constexpr auto write_exec_report = [](auto& w) {
+    w.order_id("ORDER-1").cl_ord_id("ORD-000001").exec_id("EXEC-1")
+     .exec_type('0').ord_status('0').side('1').order_qty(nf::Decimal{100, 0})
+     .leaves_qty(nf::Decimal{100, 0}).cum_qty(nf::Decimal{0, 0})
+     .avg_px(nf::Decimal{0, 0}).symbol("AAPL");
 };
-
-// Exact 0.1.0 FIX 4.4 ExecutionReport (OrderAck) parity workload: 11 business fields.
-using ErShape = nf::Fields<
-    nf::Field<37, nf::FieldKind::string>,
-    nf::Field<11, nf::FieldKind::string>,
-    nf::Field<17, nf::FieldKind::string>,
-    nf::Field<150, nf::FieldKind::character>,
-    nf::Field<39, nf::FieldKind::character>,
-    nf::Field<54, nf::FieldKind::character>,
-    nf::Field<38, nf::FieldKind::decimal>,
-    nf::Field<151, nf::FieldKind::decimal>,
-    nf::Field<14, nf::FieldKind::decimal>,
-    nf::Field<6, nf::FieldKind::decimal>,
-    nf::Field<55, nf::FieldKind::string>>;
-
-fix::ExecutionReportFixed<ErShape, 128> make_exec_report() {
-    fix::ExecutionReportFixed<ErShape, 128> er;
-    (void)er.order_id("ORDER-1");
-    (void)er.cl_ord_id("ORD-000001");
-    (void)er.exec_id("EXEC-1");
-    (void)er.exec_type('0');
-    (void)er.ord_status('0');
-    (void)er.side('1');
-    (void)er.order_qty(nf::Decimal{100, 0});
-    (void)er.leaves_qty(nf::Decimal{100, 0});
-    (void)er.cum_qty(nf::Decimal{0, 0});
-    (void)er.avg_px(nf::Decimal{0, 0});
-    (void)er.symbol("AAPL");
-    return er;
-}
 
 // Zero-syscall in-memory DirectTransport to measure pure pre-TCP FIX engine latency
 // (Codec + full 912-field FIX 4.4 Schema validation + SessionCore + v2 mmap Journal + Handler callback).
@@ -260,7 +177,6 @@ struct EchoPeer {
         std::array<char, 4096> tx_buf{};
         std::array<nf::FieldView, 64> fields{};
         std::uint64_t out_seq = 1;
-        const auto er = make_exec_report();
 
         constexpr std::string_view wt{"20261123-00:00:00.000"};
         while (!stop.load(std::memory_order_relaxed)) {
@@ -290,7 +206,7 @@ struct EchoPeer {
                     auto r = nf::encode_fix(l, h, tx_buf);
                     if (r.ok()) out_n = r.value();
                 } else if (mt.value().value == "D") {
-                    auto r = nf::encode_fix(er, h, tx_buf);
+                    auto r = nf::encode_fix44_stream<fix::ExecutionReport>(h, tx_buf, write_exec_report);
                     if (r.ok()) out_n = r.value();
                 } else if (mt.value().value == "5") {
                     auto l = nf::message<"5">();
@@ -369,40 +285,12 @@ void print_ns_row(std::string_view title, const LatencyStats& s, std::string_vie
 }
 
 bool run_user_encode_bench(std::size_t warmup, std::size_t samples) {
-    ReusablePartyOrder order;
     std::array<char, 1024> wire{};
     constexpr std::string_view wt{"20261123-00:00:00.000"};
-
-    for (std::size_t i = 0; i < warmup; ++i) {
-        if (!order.populate("ORD-000001").ok()) return false;
-        nf::SessionHeader h{"BUY", "SELL", i + 2, wt};
-        if (!nf::encode_fix44(order.view(), h, wire).ok()) return false;
-    }
-
-    std::vector<std::uint64_t> enc_ns;
-    enc_ns.reserve(samples);
     std::uint64_t sink = 0;
-    nf::bench_audit::reset();
-    nf::bench_audit::enable();
-    for (std::size_t i = 0; i < samples; ++i) {
-        nf::SessionHeader h{"BUY", "SELL", i + 2, wt};
-        const std::uint64_t t0 = now_ns();
-        if (!order.populate("ORD-000001").ok()) { nf::bench_audit::disable(); return false; }
-        const auto res = nf::encode_fix44(order.view(), h, wire);
-        const std::uint64_t t1 = now_ns();
-        if (!res.ok()) { nf::bench_audit::disable(); return false; }
-        sink += static_cast<unsigned char>(wire[res.value() - 1]);
-        enc_ns.push_back(t1 - t0);
-    }
-    nf::bench_audit::disable();
-    const volatile std::uint64_t keep = sink;
-    (void)keep;
+    std::cout << "=== FIX 4.4 Workload: Full 912-Field Schema | NewOrderSingle + NoPartyIDs[1] & ExecutionReport ===\n";
 
-    const auto stats = compute_stats(enc_ns, nf::bench_audit::calls());
-    std::cout << "=== 0.1.0-Parity Workload: Full 912-Field FIX 4.4 Schema | NewOrderSingle (7 fields + NoPartyIDs[1], 3 party fields) & ExecutionReport (11 fields) ===\n";
-    print_ns_row("  User Encode (Fixed in-loop fill + encode_fix44, no session/journal)", stats, "msgs/sec");
-
-    // StreamWriter comparison on identical workload
+    // Construct and encode the order directly into the output buffer.
     for (std::size_t i = 0; i < warmup; ++i) {
         nf::SessionHeader h{"BUY", "SELL", i + 2, wt};
         if (!nf::encode_fix44_stream<fix::NewOrderSingle>(h, wire, [&](auto& w) {
@@ -488,12 +376,10 @@ bool run_pre_tcp_bench(std::size_t warmup, std::size_t samples, LatencyStats& co
         }
     }
 
-    ReusablePartyOrder order;
-    const auto er = make_exec_report();
 
     auto feed_next_er = [&]() -> bool {
         nf::SessionHeader h{"SELL", "BUY", peer_seq++, wt};
-        auto enc = nf::encode_fix(er, h, peer_buf);
+        auto enc = nf::encode_fix44_stream<fix::ExecutionReport>(h, peer_buf, write_exec_report);
         if (!enc.ok()) return false;
         init.transport().feed_rx({peer_buf.data(), enc.value()});
         return true;

@@ -47,7 +47,6 @@ int main(int argc,char** argv) {
     std::filesystem::create_directories(parent);
     auto pattern=(parent/"nimblefix-session-bench-XXXXXX").string();
     auto* directory=mkdtemp(pattern.data()); require(directory!=nullptr);
-    using Shape=nimblefix::Fields<nimblefix::Field<900001,nimblefix::FieldKind::signed_integer>>;
     nimblefix::SessionCallbacks sell_callbacks;
     std::size_t delivered_count=0;
     sell_callbacks.on_message=[](auto& context,const auto& view,const auto&) {
@@ -55,8 +54,8 @@ int main(int argc,char** argv) {
         if(!field.ok()) return field.status();
         int value=0; auto parsed=std::from_chars(field.value().value.data(),field.value().value.data()+field.value().value.size(),value);
         if(parsed.ec!=std::errc{}) return nimblefix::Status{nimblefix::ErrorCode::invalid_value};
-        nimblefix::FixedMessage<"Z",Shape,0> reply;
-        auto status=reply.set<900001>(value); if(!status.ok()) return status;
+        auto reply=nimblefix::message<"Z">().set<900001>(value);
+        if(!reply.status().ok()) return reply.status();
         return context.send(reply).status();
     };
     nimblefix::SessionCallbacks buy_callbacks;
@@ -81,13 +80,13 @@ int main(int argc,char** argv) {
             require(!buy.needs_write()&&!sell.needs_write());
         };
         pump(); require(buy.state()==nimblefix::SessionState::active&&sell.state()==nimblefix::SessionState::active);
-        nimblefix::FixedMessage<"Z",Shape,0> request;
         std::vector<std::uint64_t> samples(count);
         rusage before{},after{};
         for(std::size_t i=0;i<count+100;++i) {
             if(i==100)getrusage(RUSAGE_SELF,&before);
             to_sell.now=to_buy.now=i+2;
-            require(request.set<900001>(static_cast<int>(i)).ok());
+            auto request=nimblefix::message<"Z">().set<900001>(static_cast<int>(i));
+            require(request.status().ok());
             allocations=sync_calls=0;tracking=i>=100;
             const auto start=std::chrono::steady_clock::now();
             require(buy.send(request,i+2,wall).ok());pump();

@@ -22,7 +22,7 @@
 
 | 层级 | CMake / xmake 目标 | 包含能力 | 外部依赖 |
 | :--- | :--- | :--- | :--- |
-| **Core（核心层）** | `NimbleFIX::nimblefix_core` / `nimblefix-core` | 流式编码器（`StreamWriter`）、`Fixed<...>`、分段 mmap 日志、跨进程无锁 SPMC `JournalTailer`、`SessionCore`、非阻塞 TCP（`sendmsg` 批发送）、`DirectInitiator`、多节点主备切换、无锁 SPSC `DirectSendQueue`、mmap 遥测、`JournalReplayer` | C++20 + `pthread` |
+| **Core（核心层）** | `NimbleFIX::nimblefix_core` / `nimblefix-core` | 流式编码器（`StreamWriter`）、分段 mmap 日志、跨进程无锁 SPMC `JournalTailer`、`SessionCore`、非阻塞 TCP（`sendmsg` 批发送）、`DirectInitiator`、多节点主备切换、无锁 SPSC `DirectSendQueue`、mmap 遥测、`JournalReplayer` | C++20 + `pthread` |
 | **Core + TLS** | `NimbleFIX::nimblefix_core_tls` / `nimblefix-core-tls` | Core 全部能力 + 非阻塞 OpenSSL 3 `DirectTlsTransport`（TLS 1.2/1.3、CA/SAN 校验、双向 mTLS） | OpenSSL 3+ |
 | **Full Runtime（完整运行时）** | `NimbleFIX::nimblefix` / `nimblefix` | 以上全部能力 + `Engine<Schema, Inline\|Queued>`、多核 `ShardedEngine`、Acceptor、可插拔 `IoBackend`（`epoll` / `busy_poll` / `io_uring`）、MPSC `Sender`、SPSC `ProducerLane`、可选运行期 XML（`NimbleFIX::nimblefix_xml`） | 可选 `liburing`、`libxml2` |
 
