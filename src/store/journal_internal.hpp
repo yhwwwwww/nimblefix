@@ -27,10 +27,17 @@ struct Segment {
     // Explicit acquire/release lease counter replaces unsynchronized shared_ptr::use_count().
     std::atomic<std::size_t> active_leases{0};
 
-    ~Segment() {
+    void close_and_unmap() noexcept {
         if (mapping != nullptr && mapping_size != 0) ::munmap(mapping, mapping_size);
+        mapping = nullptr;
+        mapping_size = 0;
         if (fd >= 0) ::close(fd);
+        fd = -1;
+        write_offset = store::superblock_size;
+        index = 0;
     }
+
+    ~Segment() { close_and_unmap(); }
 };
 
 } // namespace store
@@ -83,7 +90,8 @@ namespace store {
     std::size_t capacity_bytes,
     std::size_t max_segments,
     std::size_t audit_bytes,
-    const JournalTestHook& test_hook) noexcept;
+    const JournalTestHook& test_hook,
+    std::shared_ptr<Segment> reusable = {}) noexcept;
 
 // Opens an existing data segment file and verifies its v2 superblock header.
 [[nodiscard]] Result<std::shared_ptr<Segment>> open_existing_segment(

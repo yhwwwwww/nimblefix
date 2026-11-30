@@ -35,6 +35,11 @@ struct WireHints {
     bool builtin_only{false};
 };
 
+// Prevalidate a span of Length/Data pairs once at session setup so hot-path
+// inspect_frame / parse_flat_verified calls skip repeated hint validation.
+[[nodiscard]] Result<WireHints> prevalidate_wire_hints(
+    std::span<const LengthDataPair> pairs) noexcept;
+
 struct FrameView {
     // Exactly one complete frame; coalesced input after it is not included.
     std::string_view bytes{};
@@ -42,6 +47,8 @@ struct FrameView {
     FixVersion version{FixVersion::fix44};
     std::uint32_t body_start_offset{};
     std::uint32_t checksum_offset{};
+    std::uint16_t begin_delimiter_offset{};
+    std::uint16_t msg_type_end_offset{};
 };
 
 // On success, output.bytes is the first validated frame and output.consumed is
@@ -63,9 +70,10 @@ namespace detail {
 // Generation-stamped O(1) top-level field index populated during single-pass
 // schema validation. Zero memset on begin(); touches only present fields.
 struct ParsedFieldIndex {
-    static constexpr std::size_t max_members = 768;
+    static constexpr std::size_t max_members = 1024;
     std::array<std::uint16_t, max_members> wire_idx{};
     std::array<std::uint16_t, max_members> group_end{};
+    std::array<std::uint16_t, max_members> group_count{};
     std::array<std::uint32_t, max_members> stamp{};
     std::uint32_t generation{1};
     std::uint32_t msg_index{0xFFFF'FFFFu};
@@ -85,10 +93,14 @@ struct ParsedFieldIndex {
         msg_index = 0xFFFF'FFFFu;
     }
 
-    void record(std::uint32_t member_idx, std::size_t field_idx, std::size_t end_idx = 0) noexcept {
+    void record(std::uint32_t member_idx,
+                std::size_t field_idx,
+                std::size_t end_idx = 0,
+                std::size_t entry_count = 0) noexcept {
         if (member_idx < max_members && field_idx < 0xFFFFu) {
             wire_idx[member_idx] = static_cast<std::uint16_t>(field_idx);
             group_end[member_idx] = end_idx < 0xFFFFu ? static_cast<std::uint16_t>(end_idx) : 0u;
+            group_count[member_idx] = entry_count < 0xFFFFu ? static_cast<std::uint16_t>(entry_count) : 0u;
             stamp[member_idx] = generation;
         }
     }
@@ -114,6 +126,7 @@ public:
     [[nodiscard]] Result<FieldView> find_unique(std::uint32_t tag) const noexcept;
     void bind_index(detail::ParsedFieldIndex* idx) const noexcept { parsed_index_ = idx; }
     [[nodiscard]] detail::ParsedFieldIndex* parsed_index() const noexcept { return parsed_index_; }
+    [[nodiscard]] bool ascii_verified() const noexcept { return ascii_verified_; }
     [[nodiscard]] std::string_view msg_type() const noexcept {
         if (fields_.size() >= 3 && fields_[2].tag == tag::msg_type) return fields_[2].value;
         const auto found = find_unique(tag::msg_type);
@@ -145,6 +158,7 @@ private:
     std::string_view frame_{};
     std::span<const FieldView> fields_{};
     mutable detail::ParsedFieldIndex* parsed_index_{nullptr};
+    bool ascii_verified_{false};
 };
 
 // Revalidates the frame, then fills caller-owned scratch in wire order. The

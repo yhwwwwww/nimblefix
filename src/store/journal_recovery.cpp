@@ -231,6 +231,12 @@ Result<Journal> Journal::open(JournalConfig config) noexcept try {
         journal.outbound_index_.reserve(config.max_records);
         journal.records_data_ = journal.records_.data();
         journal.segments_.reserve(max_segments);
+        journal.recycled_segments_.reserve(max_segments);
+        const std::size_t max_possible_outbound = std::min<std::size_t>(
+            config.max_records,
+            max_segments * ((segment_bytes - superblock_size) / 72U + 1U));
+        journal.checkpoint_buffer_.reserve(
+            checkpoint_fixed_size + journal.session_key_.size() + max_possible_outbound * 16U);
         if (audit_budget != 0) journal.epoch_audit_records_.reserve(audit_entry_count);
         if (config.max_readers != 0)
             journal.reader_registry_ = std::make_shared<JournalReader::Registry>(config.max_readers);
@@ -796,6 +802,10 @@ Result<Journal> Journal::open(JournalConfig config) noexcept try {
     journal.checkpoint_.lowest_retained_record_id = lowest_id;
     journal.published_record_count_.store(journal.records_.size(), std::memory_order_release);
     journal.records_data_ = journal.records_.data();
+    if (config.async_maintenance && config.test_hook.callback == nullptr) {
+        journal.start_async_maintainer();
+        if (!journal.async_) return fail(Status{ErrorCode::capacity_exceeded, 0, 0});
+    }
     return journal;
 } catch (const std::bad_alloc&) {
     return Status{ErrorCode::capacity_exceeded, 0, 0};

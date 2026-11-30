@@ -180,7 +180,13 @@ int main() {
     while (running.load(std::memory_order_relaxed)) {
         (void)init.poll_once();
         (void)init.reconnect_if_due();
-        (void)init.poll_maintenance(); // pre-allocates/prunes journal segments off hot path
+        (void)init.poll_maintenance(); // pre-allocates/prunes journal segments off hot path (or set cfg.journal_async_maintenance = true)
+        // Optional sparse-arrival cache warmup (0 alloc, does NOT advance MsgSeqNum, write Journal, or transmit):
+        // (void)init.warmup_stream<fix::NewOrderSingle>([](auto& w) {
+        //     w.cl_ord_id("WARM").symbol("AAPL").side('1')
+        //      .transact_time("20261125-09:30:00.000000")
+        //      .order_qty(nf::Decimal{100, 0}).ord_type('1');
+        // });
     }
     (void)init.logout("shutdown");
 }
@@ -518,7 +524,7 @@ nimblefix-schema-gen --output generated/fix44.hpp --namespace my::fix44 schemas/
 nimblefix-schema-gen --output generated/venue.hpp --namespace my::venue \
   --messages NewOrderSingle,OrderCancelRequest,ExecutionReport schemas/standard/FIX44.xml
 
-# 3. Log-driven pruning from recorded SOH / pipe ('|') / .nfxj logs:
+# 3. Log-driven pruning & Expected-Order transition learning from recorded SOH / pipe ('|') / .nfxj logs:
 nimblefix-schema-gen --output generated/venue.hpp --namespace my::venue \
   --from-fix-log ./captures/session.log schemas/standard/FIX44.xml
 

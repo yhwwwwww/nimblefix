@@ -18,6 +18,10 @@
 #include <nimblefix/protocol.hpp>
 #include <nimblefix/status.hpp>
 
+#if defined(__SSE2__) || defined(__x86_64__) || defined(_M_X64)
+#include <emmintrin.h>
+#endif
+
 namespace nimblefix {
 
 struct SessionHeader;
@@ -114,11 +118,34 @@ inline constexpr char kStreamDigitPairs[201] =
     return p;
 }
 
-// Auto-vectorizes cleanly to SSE2 psadbw under -O3.
+// Explicit SSE2 psadbw checksum with dual accumulators (portable scalar fallback).
 [[nodiscard]] inline unsigned fast_checksum_bytes(const char* data, std::size_t n) noexcept {
     const auto* raw = reinterpret_cast<const unsigned char*>(data);
     std::uint32_t sum = 0;
-    for (std::size_t i = 0; i < n; ++i) sum += raw[i];
+    std::size_t i = 0;
+#if defined(__SSE2__) || defined(__x86_64__) || defined(_M_X64)
+    if (n >= 16U) {
+        const __m128i zero = _mm_setzero_si128();
+        __m128i acc0 = zero;
+        __m128i acc1 = zero;
+        for (; i + 32U <= n; i += 32U) {
+            const __m128i v0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(raw + i));
+            const __m128i v1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(raw + i + 16U));
+            acc0 = _mm_add_epi64(acc0, _mm_sad_epu8(v0, zero));
+            acc1 = _mm_add_epi64(acc1, _mm_sad_epu8(v1, zero));
+        }
+        if (i + 16U <= n) {
+            const __m128i v0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(raw + i));
+            acc0 = _mm_add_epi64(acc0, _mm_sad_epu8(v0, zero));
+            i += 16U;
+        }
+        acc0 = _mm_add_epi64(acc0, acc1);
+        const __m128i hi = _mm_unpackhi_epi64(acc0, zero);
+        acc0 = _mm_add_epi64(acc0, hi);
+        sum = static_cast<std::uint32_t>(_mm_cvtsi128_si32(acc0));
+    }
+#endif
+    for (; i < n; ++i) sum += raw[i];
     return sum & 0xffU;
 }
 

@@ -19,9 +19,14 @@ Result<std::shared_ptr<Segment>> create_segment_atomic(
     std::size_t capacity_bytes,
     std::size_t max_segments,
     std::size_t audit_bytes,
-    const JournalTestHook& test_hook) noexcept try {
-    const auto final_path = segment_path(base_path, index);
-    const auto temp_path = make_temp_path(final_path);
+    const JournalTestHook& test_hook,
+    std::shared_ptr<Segment> reusable) noexcept try {
+    FixedPathBuffer final_path{};
+    FixedPathBuffer temp_path{};
+    if (!format_segment_path(final_path, base_path, index) ||
+        !format_temp_path(temp_path, final_path.view())) {
+        return Status{ErrorCode::invalid_config, 0, 0};
+    }
 
     const int fd = ::open(temp_path.c_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
     if (fd < 0) return io_status(errno);
@@ -55,12 +60,20 @@ Result<std::shared_ptr<Segment>> create_segment_atomic(
 
     std::shared_ptr<Segment> segment;
     try {
-        segment = std::make_shared<Segment>();
+        if (reusable) {
+            segment = std::move(reusable);
+            segment->close_and_unmap();
+            segment->active_leases.store(0, std::memory_order_relaxed);
+        } else {
+            segment = std::make_shared<Segment>();
+            segment->path.reserve(base_path.size() + 32U);
+        }
         segment->fd = fd;
         segment->mapping = mapping;
         segment->mapping_size = segment_bytes;
+        segment->write_offset = superblock_size;
         segment->index = index;
-        segment->path = final_path;
+        segment->path.assign(final_path.c_str(), final_path.size);
     } catch (...) {
         (void)::munmap(mapping, segment_bytes);
         cleanup_fd();
@@ -135,6 +148,7 @@ Result<std::shared_ptr<Segment>> open_existing_segment(
         segment->mapping = mapping;
         segment->mapping_size = segment_bytes;
         segment->index = index;
+        segment->path.reserve(base_path.size() + 32U);
         segment->path = data_path;
     } catch (...) {
         (void)::munmap(mapping, segment_bytes);

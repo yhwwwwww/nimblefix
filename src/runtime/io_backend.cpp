@@ -23,7 +23,14 @@ namespace nimblefix {
 
 bool io_uring_available() noexcept {
 #if defined(NIMBLEFIX_ENABLE_IO_URING)
-    return true;
+    static const bool runtime_ok = []() noexcept {
+        io_uring probe{};
+        const int rc = io_uring_queue_init(2U, &probe, 0U);
+        if (rc < 0) return false;
+        io_uring_queue_exit(&probe);
+        return true;
+    }();
+    return runtime_ok;
 #else
     return false;
 #endif
@@ -215,6 +222,16 @@ public:
         idle_strategy_ = config.idle_strategy;
         spin_iters_ = config.idle_spin_iterations;
         yield_iters_ = config.idle_yield_iterations;
+        register_files_enabled_ = config.uring_register_files;
+        max_fixed_files_ = std::clamp<std::uint32_t>(config.uring_max_registered_files, 16U, 16384U);
+        if (register_files_enabled_) {
+            fixed_slot_ring_.resize(max_fixed_files_);
+            for (std::uint32_t i = 0; i < max_fixed_files_; ++i) {
+                fixed_slot_ring_[i] = static_cast<int>(i);
+            }
+            fixed_slot_head_ = 0;
+            fixed_slot_count_ = max_fixed_files_;
+        }
         const std::uint32_t depth = std::clamp<std::uint32_t>(config.uring_queue_depth, 32U, 4096U);
         io_uring_params params{};
         if (config.uring_sqpoll) {
@@ -248,13 +265,17 @@ public:
             return Status::success();
         }
         rc = io_uring_queue_init(depth, &ring_, 0);
-        if (rc < 0) return Status{ErrorCode::io_error, 0, static_cast<std::size_t>(-rc)};
+        if (rc < 0) {
+            if (rc == -ENOSYS || rc == -EPERM) return Status{ErrorCode::unsupported};
+            return Status{ErrorCode::io_error, 0, static_cast<std::size_t>(-rc)};
+        }
         initialized_ = true;
         return Status::success();
     }
 
     [[nodiscard]] IoBackendKind kind() const noexcept override { return IoBackendKind::io_uring; }
     [[nodiscard]] bool supports_proactor() const noexcept override { return true; }
+    [[nodiscard]] std::size_t registered_file_count() const noexcept override { return active_fixed_files_; }
 
     void remove(IoTag& tag) noexcept override {
         if (initialized_ && tag.poll_armed) {
@@ -263,6 +284,9 @@ public:
                 io_uring_sqe_set_data64(sqe, op_cancel);
                 ++pending_sqes_;
             }
+        }
+        if (initialized_ && tag.fixed_slot >= 0) {
+            unregister_fixed_slot(tag);
         }
         tag.fd = -1;
         tag.events = 0;
@@ -277,14 +301,22 @@ public:
         }
         if (tag.poll_armed && tag.fd == fd && tag.events == desired_events) return;
         if (tag.poll_armed) {
-            remove(tag);
+            if (auto* sqe = acquire_sqe()) {
+                io_uring_prep_poll_remove(sqe, encode_data(&tag, op_poll));
+                io_uring_sqe_set_data64(sqe, op_cancel);
+                ++pending_sqes_;
+            }
+            tag.poll_armed = false;
         }
+        std::uint8_t sqe_flags = 0;
+        const int target_fd = resolve_sqe_fd(tag, fd, sqe_flags);
         auto* sqe = acquire_sqe();
         if (sqe == nullptr) return;
         unsigned poll_mask = 0;
         if (desired_events & io_event_read) poll_mask |= POLLIN;
         if (desired_events & io_event_write) poll_mask |= POLLOUT;
-        io_uring_prep_poll_add(sqe, fd, poll_mask);
+        io_uring_prep_poll_add(sqe, target_fd, poll_mask);
+        sqe->flags |= sqe_flags;
         io_uring_sqe_set_data64(sqe, encode_data(&tag, op_poll));
         ++pending_sqes_;
         tag.fd = fd;
@@ -295,9 +327,12 @@ public:
 
     [[nodiscard]] bool submit_recv(IoTag& tag, int fd, std::span<char> buffer) noexcept override {
         if (!initialized_ || fd < 0 || buffer.empty()) return false;
+        std::uint8_t sqe_flags = 0;
+        const int target_fd = resolve_sqe_fd(tag, fd, sqe_flags);
         auto* sqe = acquire_sqe();
         if (sqe == nullptr) return false;
-        io_uring_prep_recv(sqe, fd, buffer.data(), buffer.size(), 0);
+        io_uring_prep_recv(sqe, target_fd, buffer.data(), buffer.size(), 0);
+        sqe->flags |= sqe_flags;
         io_uring_sqe_set_data64(sqe, encode_data(&tag, op_recv));
         ++pending_sqes_;
         return true;
@@ -305,9 +340,12 @@ public:
 
     [[nodiscard]] bool submit_send(IoTag& tag, int fd, std::span<const char> buffer) noexcept override {
         if (!initialized_ || fd < 0 || buffer.empty()) return false;
+        std::uint8_t sqe_flags = 0;
+        const int target_fd = resolve_sqe_fd(tag, fd, sqe_flags);
         auto* sqe = acquire_sqe();
         if (sqe == nullptr) return false;
-        io_uring_prep_send(sqe, fd, buffer.data(), buffer.size(), MSG_NOSIGNAL);
+        io_uring_prep_send(sqe, target_fd, buffer.data(), buffer.size(), MSG_NOSIGNAL);
+        sqe->flags |= sqe_flags;
         io_uring_sqe_set_data64(sqe, encode_data(&tag, op_send));
         ++pending_sqes_;
         return true;
@@ -319,6 +357,23 @@ public:
             io_uring_prep_cancel_fd(sqe, fd, IORING_ASYNC_CANCEL_ALL);
             io_uring_sqe_set_data64(sqe, op_cancel);
             ++pending_sqes_;
+        }
+    }
+
+    void cancel_tag(IoTag& tag, int fd) noexcept override {
+        if (!initialized_) return;
+        if (auto* sqe = acquire_sqe()) {
+            io_uring_prep_cancel64(sqe, encode_data(&tag, op_recv), IORING_ASYNC_CANCEL_ALL);
+            io_uring_sqe_set_data64(sqe, op_cancel);
+            ++pending_sqes_;
+        }
+        if (auto* sqe = acquire_sqe()) {
+            io_uring_prep_cancel64(sqe, encode_data(&tag, op_send), IORING_ASYNC_CANCEL_ALL);
+            io_uring_sqe_set_data64(sqe, op_cancel);
+            ++pending_sqes_;
+        }
+        if (tag.fixed_slot < 0 && fd >= 0) {
+            cancel_fd(fd);
         }
     }
 
@@ -444,10 +499,79 @@ private:
     }
 
     [[nodiscard]] int ensure_enabled() noexcept {
-        if (!needs_enable_) return 0;
-        const int rc = io_uring_enable_rings(&ring_);
-        if (rc == 0) needs_enable_ = false;
-        return rc;
+        if (needs_enable_) {
+            const int rc = io_uring_enable_rings(&ring_);
+            if (rc < 0) return rc;
+            needs_enable_ = false;
+        }
+        if (register_files_enabled_ && !file_table_attempted_) {
+            file_table_attempted_ = true;
+            int rc = io_uring_register_files_sparse(&ring_, max_fixed_files_);
+            if (rc < 0) {
+                try {
+                    std::vector<int> empty_fds(max_fixed_files_, -1);
+                    rc = io_uring_register_files(&ring_, empty_fds.data(), max_fixed_files_);
+                } catch (...) {
+                    rc = -ENOMEM;
+                }
+            }
+            file_table_ready_ = (rc == 0);
+        }
+        return 0;
+    }
+
+    [[nodiscard]] int resolve_sqe_fd(IoTag& tag, int fd, std::uint8_t& out_flags) noexcept {
+        out_flags = 0;
+        // Never enable SINGLE_ISSUER rings prematurely on a setup thread (e.g. Engine::create()
+        // queueing wake_fd before Engine::run() starts on its dedicated reactor owner thread).
+        if (fd < 0 || !register_files_enabled_ || needs_enable_) return fd;
+        if (tag.fixed_slot >= 0 && tag.registered_fd == fd && file_table_ready_) [[likely]] {
+            out_flags = IOSQE_FIXED_FILE;
+            return tag.fixed_slot;
+        }
+        if (!file_table_ready_) {
+            if (ensure_enabled() < 0 || !file_table_ready_) return fd;
+        }
+        if (tag.fixed_slot >= 0) {
+            if (io_uring_register_files_update(&ring_, static_cast<unsigned>(tag.fixed_slot), &fd, 1U) == 1) {
+                tag.registered_fd = fd;
+                out_flags = IOSQE_FIXED_FILE;
+                return tag.fixed_slot;
+            }
+            unregister_fixed_slot(tag);
+            return fd;
+        }
+        if (fixed_slot_count_ == 0 || fixed_slot_ring_.empty()) return fd;
+        const int slot = fixed_slot_ring_[fixed_slot_head_];
+        if (io_uring_register_files_update(&ring_, static_cast<unsigned>(slot), &fd, 1U) != 1) {
+            return fd;
+        }
+        fixed_slot_head_ = (fixed_slot_head_ + 1U) % fixed_slot_ring_.size();
+        --fixed_slot_count_;
+        ++active_fixed_files_;
+        tag.fixed_slot = slot;
+        tag.registered_fd = fd;
+        out_flags = IOSQE_FIXED_FILE;
+        return slot;
+    }
+
+    void unregister_fixed_slot(IoTag& tag) noexcept {
+        const int slot = tag.fixed_slot;
+        tag.fixed_slot = -1;
+        tag.registered_fd = -1;
+        if (slot < 0 || !file_table_ready_) return;
+        if (pending_sqes_ != 0 && ensure_enabled() == 0) {
+            (void)io_uring_submit(&ring_);
+            pending_sqes_ = 0;
+        }
+        const int minus_one = -1;
+        (void)io_uring_register_files_update(&ring_, static_cast<unsigned>(slot), &minus_one, 1U);
+        if (!fixed_slot_ring_.empty() && fixed_slot_count_ < fixed_slot_ring_.size()) {
+            const std::size_t tail = (fixed_slot_head_ + fixed_slot_count_) % fixed_slot_ring_.size();
+            fixed_slot_ring_[tail] = slot;
+            ++fixed_slot_count_;
+        }
+        if (active_fixed_files_ != 0) --active_fixed_files_;
     }
 
     io_uring_sqe* acquire_sqe() noexcept {
@@ -463,6 +587,14 @@ private:
     bool initialized_{false};
     bool needs_enable_{false};
     bool defer_taskrun_{false};
+    bool register_files_enabled_{true};
+    bool file_table_attempted_{false};
+    bool file_table_ready_{false};
+    std::uint32_t max_fixed_files_{1024};
+    std::vector<int> fixed_slot_ring_{};
+    std::size_t fixed_slot_head_{0};
+    std::size_t fixed_slot_count_{0};
+    std::size_t active_fixed_files_{0};
     std::uint32_t pending_sqes_{0};
     IdleStrategy idle_strategy_{IdleStrategy::sleep};
     std::uint32_t spin_iters_{10'000};

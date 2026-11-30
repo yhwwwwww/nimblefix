@@ -25,6 +25,8 @@ struct alignas(8) IoTag {
     std::uint8_t kind{};
     void* pointer{};
     int fd{-1};
+    int fixed_slot{-1};
+    int registered_fd{-1};
     std::uint32_t events{};
     std::uint32_t in_flight_polls{};
     bool poll_armed{};
@@ -58,7 +60,12 @@ public:
         return false;
     }
     virtual void cancel_fd(int fd) noexcept { (void)fd; }
+    virtual void cancel_tag(IoTag& tag, int fd) noexcept {
+        (void)tag;
+        cancel_fd(fd);
+    }
     virtual void flush_submissions() noexcept {}
+    [[nodiscard]] virtual std::size_t registered_file_count() const noexcept { return 0; }
 
     // Submits queued SQEs (if any) and waits up to wait_ms for completions.
     // Returns completion count (>= 0), or -1 with errno set on error.

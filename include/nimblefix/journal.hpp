@@ -61,6 +61,9 @@ struct JournalConfig {
     // Zero disables the concurrent JournalReader registry (zero hot-path reader overhead).
     std::size_t max_readers{16};
     std::uint64_t max_reader_lag_records{65'536};
+    // Offload checkpoint file writes, retired-segment unlinks, and spare-segment
+    // pre-allocation/pre-faulting to a background worker thread.
+    bool async_maintenance{false};
 };
 
 struct JournalRecord {
@@ -258,7 +261,11 @@ public:
     // Off-hot-path maintenance: flushes pending rotation checkpoint and refills
     // preallocated spare segments. Returns success when idle.
     [[nodiscard]] Status poll_maintenance() noexcept;
-    [[nodiscard]] bool needs_maintenance() const noexcept { return maintenance_needed_; }
+    // Drains any in-flight asynchronous maintenance tasks synchronously.
+    [[nodiscard]] Status flush_maintenance() noexcept;
+    [[nodiscard]] bool needs_maintenance() const noexcept {
+        return maintenance_needed_ || (async_ != nullptr && segments_.size() < max_segments_);
+    }
 
     [[nodiscard]] std::span<const JournalRecord> records() const noexcept { return records_; }
     [[nodiscard]] const JournalRecord* find_record(RecordId id) const noexcept;
@@ -295,15 +302,22 @@ public:
     [[nodiscard]] std::size_t used_bytes() const noexcept { return used_total_bytes_; }
 
 private:
+    struct AsyncMaintainer;
     friend class JournalReader;
-    Journal() noexcept = default;
+    Journal() noexcept;
+    void start_async_maintainer() noexcept;
     void reset() noexcept;
     void quiesce_readers() noexcept;
     using Segment = store::Segment;
     [[nodiscard]] Status reader_next(JournalReader::State& state, JournalRecord& record) noexcept;
     void advance_completed_inbound_cursor() noexcept;
-    [[nodiscard]] Status write_checkpoint_file(const JournalCheckpoint& checkpoint) noexcept;
+    void serialize_checkpoint(const JournalCheckpoint& checkpoint,
+                              std::uint32_t min_segment_index,
+                              std::vector<unsigned char>& out_bytes) const noexcept;
+    [[nodiscard]] Status write_checkpoint_file(const JournalCheckpoint& checkpoint,
+                                               std::uint32_t min_segment_index = 0) noexcept;
     [[nodiscard]] Status refill_spare_segments() noexcept;
+    void harvest_async_segments_locked() noexcept;
     [[nodiscard]] Status append_epoch_audit(std::uint32_t previous_epoch,
                                             std::uint32_t next_epoch,
                                             RecordId record_id,
@@ -347,6 +361,9 @@ private:
     std::size_t audit_bytes_{};
     std::size_t audit_count_{};
     std::vector<EpochAuditRecord> epoch_audit_records_{};
+    std::vector<unsigned char> checkpoint_buffer_{};
+    std::vector<std::shared_ptr<Segment>> recycled_segments_{};
+    std::unique_ptr<AsyncMaintainer> async_{};
 };
 
 inline constexpr std::uint32_t journal_format_version = 2;

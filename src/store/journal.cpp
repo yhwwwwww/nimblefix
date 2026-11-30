@@ -6,8 +6,11 @@
 #include <cerrno>
 #include <cstdint>
 #include <cstring>
+#include <condition_variable>
 #include <limits>
+#include <mutex>
 #include <new>
+#include <span>
 #include <string>
 #include <thread>
 #include <utility>
@@ -20,6 +23,202 @@
 namespace nimblefix {
 
 using namespace store;
+
+namespace {
+
+[[nodiscard]] Status flush_checkpoint_bytes_raw(std::string_view base_path,
+                                                std::span<const unsigned char> bytes,
+                                                const JournalTestHook& test_hook) noexcept {
+    FixedPathBuffer target{};
+    FixedPathBuffer temporary{};
+    if (!format_checkpoint_path(target, base_path) ||
+        !format_temp_path(temporary, target.view())) {
+        return {ErrorCode::invalid_config, 0, 0};
+    }
+    const int fd = ::open(temporary.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (fd < 0) return io_status(errno);
+    const auto write_status = write_all(fd, bytes.data(), bytes.size());
+    const int close_result = ::close(fd);
+    if (!write_status.ok() || close_result != 0) {
+        const auto status = write_status.ok() ? io_status(errno) : write_status;
+        (void)::unlink(temporary.c_str());
+        return status;
+    }
+    if (::rename(temporary.c_str(), target.c_str()) != 0) {
+        const int saved = errno;
+        (void)::unlink(temporary.c_str());
+        return io_status(saved);
+    }
+    if (test_hook.callback != nullptr)
+        test_hook.callback(JournalFaultPoint::checkpoint_published, test_hook.context);
+    return Status::success();
+}
+
+} // namespace
+
+struct Journal::AsyncMaintainer {
+    std::mutex mu{};
+    std::condition_variable cv{};
+    std::condition_variable done_cv{};
+    bool stop{false};
+    bool busy{false};
+    bool has_checkpoint{false};
+    std::vector<unsigned char> pending_checkpoint{};
+    std::vector<unsigned char> worker_checkpoint{};
+    std::vector<std::shared_ptr<Segment>> pending_retired{};
+    std::vector<std::shared_ptr<Segment>> worker_retired{};
+    std::vector<std::shared_ptr<Segment>> recycled_pool{};
+    std::vector<std::shared_ptr<Segment>> ready_segments{};
+    std::uint32_t create_next_index{0};
+    std::uint32_t create_end_index{0};
+    std::size_t inflight_creations{0};
+    Status sticky_error{};
+
+    std::string base_path{};
+    std::string session_key{};
+    std::size_t segment_bytes{};
+    std::size_t capacity_bytes{};
+    std::size_t max_segments{};
+    std::size_t audit_bytes{};
+    std::thread worker{};
+
+    static void run_worker(AsyncMaintainer* self) noexcept {
+        std::unique_lock<std::mutex> lock(self->mu);
+        for (;;) {
+            self->cv.wait(lock, [&] {
+                return self->stop || self->has_checkpoint || !self->pending_retired.empty() ||
+                       self->create_next_index < self->create_end_index;
+            });
+            if (!self->has_checkpoint && self->pending_retired.empty() &&
+                self->create_next_index >= self->create_end_index) {
+                self->busy = false;
+                self->done_cv.notify_all();
+                if (self->stop) break;
+                continue;
+            }
+            self->busy = true;
+            const bool do_cp = self->has_checkpoint;
+            if (do_cp) {
+                std::swap(self->worker_checkpoint, self->pending_checkpoint);
+                self->has_checkpoint = false;
+            }
+            const bool do_retire = !self->pending_retired.empty();
+            if (do_retire) {
+                for (auto& s : self->pending_retired) self->worker_retired.push_back(std::move(s));
+                self->pending_retired.clear();
+                self->done_cv.notify_all();
+            }
+            const std::uint32_t idx_begin = self->create_next_index;
+            const std::uint32_t idx_end = self->create_end_index;
+            self->create_next_index = idx_end;
+            lock.unlock();
+
+            Status err{};
+            if (do_cp) {
+                err = flush_checkpoint_bytes_raw(self->base_path, self->worker_checkpoint, {});
+            }
+            if (do_retire) {
+                for (auto& seg : self->worker_retired) {
+                    if (err.ok() && ::unlink(seg->path.c_str()) != 0 && errno != ENOENT) {
+                        err = io_status(errno);
+                    }
+                    if (seg.use_count() == 1 &&
+                        seg->active_leases.load(std::memory_order_acquire) == 0 &&
+                        self->recycled_pool.size() < self->recycled_pool.capacity()) {
+                        seg->close_and_unmap();
+                        self->recycled_pool.push_back(std::move(seg));
+                    } else {
+                        seg.reset();
+                    }
+                }
+                self->worker_retired.clear();
+            }
+            std::uint32_t idx = idx_begin;
+            for (; idx < idx_end; ++idx) {
+                if (!err.ok()) break;
+                std::shared_ptr<Segment> reusable{};
+                if (!self->recycled_pool.empty()) {
+                    reusable = std::move(self->recycled_pool.back());
+                    self->recycled_pool.pop_back();
+                }
+                auto created = create_segment_atomic(
+                    self->base_path, idx, self->segment_bytes, self->session_key,
+                    self->capacity_bytes, self->max_segments, self->audit_bytes, {}, std::move(reusable));
+                if (!created.ok()) {
+                    err = created.status();
+                    break;
+                }
+                lock.lock();
+                self->ready_segments.push_back(std::move(created).value());
+                self->done_cv.notify_all();
+                lock.unlock();
+            }
+
+            lock.lock();
+            if (idx < idx_end) {
+                const std::size_t uncreated = static_cast<std::size_t>(idx_end - idx);
+                self->inflight_creations -= std::min(self->inflight_creations, uncreated);
+            }
+            if (!err.ok() && self->sticky_error.ok()) {
+                self->sticky_error = err;
+            }
+            if (!self->has_checkpoint && self->pending_retired.empty() &&
+                self->create_next_index >= self->create_end_index) {
+                self->busy = false;
+                self->done_cv.notify_all();
+                if (self->stop) break;
+            }
+        }
+    }
+
+    ~AsyncMaintainer() {
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            stop = true;
+        }
+        cv.notify_all();
+        if (worker.joinable()) worker.join();
+    }
+};
+
+Journal::Journal() noexcept = default;
+
+void Journal::start_async_maintainer() noexcept {
+    try {
+        auto state = std::make_unique<AsyncMaintainer>();
+        const std::size_t cp_cap = checkpoint_buffer_.capacity();
+        state->pending_checkpoint.reserve(cp_cap);
+        state->worker_checkpoint.reserve(cp_cap);
+        const std::size_t retire_cap = std::max<std::size_t>(max_segments_ * 8U, 64U);
+        state->pending_retired.reserve(retire_cap);
+        state->worker_retired.reserve(retire_cap);
+        state->recycled_pool.reserve(max_segments_ * 2U);
+        state->ready_segments.reserve(max_segments_ * 2U);
+        state->create_next_index = next_segment_index_;
+        state->create_end_index = next_segment_index_;
+        state->base_path = base_path_;
+        state->session_key = session_key_;
+        state->segment_bytes = segment_capacity_bytes_;
+        state->capacity_bytes = capacity_bytes_;
+        state->max_segments = max_segments_;
+        state->audit_bytes = audit_bytes_;
+        AsyncMaintainer* raw = state.get();
+        state->worker = std::thread([raw]() noexcept { AsyncMaintainer::run_worker(raw); });
+        async_ = std::move(state);
+    } catch (...) {
+        async_.reset();
+    }
+}
+
+void Journal::harvest_async_segments_locked() noexcept {
+    if (!async_ || async_->ready_segments.empty()) return;
+    for (auto& seg : async_->ready_segments) {
+        segments_.push_back(std::move(seg));
+        used_total_bytes_ += superblock_size;
+        if (async_->inflight_creations != 0) --async_->inflight_creations;
+    }
+    async_->ready_segments.clear();
+}
 
 JournalReader::JournalReader(JournalReader&& other) noexcept
     : state_(std::move(other.state_)) {}
@@ -114,6 +313,9 @@ Journal& Journal::operator=(Journal&& other) noexcept {
     audit_bytes_ = std::exchange(other.audit_bytes_, 0);
     audit_count_ = std::exchange(other.audit_count_, 0);
     epoch_audit_records_ = std::move(other.epoch_audit_records_);
+    checkpoint_buffer_ = std::move(other.checkpoint_buffer_);
+    recycled_segments_ = std::move(other.recycled_segments_);
+    async_ = std::move(other.async_);
     if (reader_registry_) {
         for (std::size_t i = 0; i < reader_registry_->capacity; ++i)
             if (reader_registry_->slots[i].claimed.load(std::memory_order_acquire))
@@ -125,6 +327,10 @@ Journal& Journal::operator=(Journal&& other) noexcept {
 Journal::~Journal() { reset(); }
 
 void Journal::reset() noexcept {
+    if (async_ && fd_ >= 0) {
+        (void)flush_maintenance();
+    }
+    async_.reset();
     quiesce_readers();
     records_.clear();
     outbound_index_.clear();
@@ -132,6 +338,8 @@ void Journal::reset() noexcept {
     reader_registry_.reset();
     published_record_count_.store(0, std::memory_order_release);
     segments_.clear();
+    recycled_segments_.clear();
+    checkpoint_buffer_.clear();
     epoch_audit_records_.clear();
     if (audit_mapping_ != nullptr && audit_file_size_ != 0)
         ::munmap(audit_mapping_, audit_file_size_);
@@ -256,15 +464,34 @@ Result<ReservedRecord> Journal::reserve(RecordKind kind,
     bool rotated = false;
     auto* segment = segments_[target_slot].get();
     if (needed_size > segment->mapping_size - segment->write_offset) {
+        if (target_slot + 1 >= segments_.size() && async_) {
+            std::unique_lock<std::mutex> lock(async_->mu);
+            harvest_async_segments_locked();
+            if (target_slot + 1 >= segments_.size() && async_->inflight_creations != 0) {
+                async_->done_cv.wait(lock, [&] {
+                    return !async_->ready_segments.empty() ||
+                           (!async_->busy && async_->create_next_index >= async_->create_end_index) ||
+                           !async_->sticky_error.ok();
+                });
+                harvest_async_segments_locked();
+            }
+            if (target_slot + 1 >= segments_.size() && !async_->sticky_error.ok())
+                return async_->sticky_error;
+        }
         if (target_slot + 1 < segments_.size()) {
             target_slot += 1;
             segment = segments_[target_slot].get();
         } else {
             if (segments_.size() >= max_segments_ || next_segment_index_ > maximum_segment_index)
                 return Status{ErrorCode::storage_full, 0, used_total_bytes_};
+            std::shared_ptr<Segment> reusable{};
+            if (!recycled_segments_.empty()) {
+                reusable = std::move(recycled_segments_.back());
+                recycled_segments_.pop_back();
+            }
             auto created = create_segment_atomic(base_path_, next_segment_index_,
                 segment_capacity_bytes_, session_key_, capacity_bytes_, max_segments_,
-                audit_bytes_, test_hook_);
+                audit_bytes_, test_hook_, std::move(reusable));
             if (!created.ok()) return created.status();
             segments_.push_back(std::move(created).value());
             used_total_bytes_ += superblock_size;
@@ -423,9 +650,14 @@ Result<JournalRecord> Journal::append(RecordKind kind,
 
 Status Journal::refill_spare_segments() noexcept {
     while (segments_.size() < max_segments_ && next_segment_index_ <= maximum_segment_index) {
+        std::shared_ptr<Segment> reusable{};
+        if (!recycled_segments_.empty()) {
+            reusable = std::move(recycled_segments_.back());
+            recycled_segments_.pop_back();
+        }
         auto created = create_segment_atomic(base_path_, next_segment_index_,
             segment_capacity_bytes_, session_key_, capacity_bytes_, max_segments_,
-            audit_bytes_, test_hook_);
+            audit_bytes_, test_hook_, std::move(reusable));
         if (!created.ok()) return created.status();
         segments_.push_back(std::move(created).value());
         used_total_bytes_ += superblock_size;
@@ -436,6 +668,50 @@ Status Journal::refill_spare_segments() noexcept {
 
 Status Journal::poll_maintenance() noexcept {
     if (fd_ < 0) return Status{ErrorCode::invalid_config, 0, 0};
+    if (async_) {
+        if (!maintenance_needed_ && segments_.size() >= max_segments_) return Status::success();
+        JournalCheckpoint next{};
+        const bool do_cp = maintenance_needed_;
+        if (do_cp) {
+            next = checkpoint();
+            ++next.generation;
+            try {
+                serialize_checkpoint(next, 0, checkpoint_buffer_);
+            } catch (...) {
+                checkpoint_stale_ = true;
+                return Status{ErrorCode::capacity_exceeded, 0, 0};
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lock(async_->mu);
+            harvest_async_segments_locked();
+            if (!async_->sticky_error.ok()) {
+                if (do_cp) checkpoint_stale_ = true;
+                return async_->sticky_error;
+            }
+            if (do_cp) {
+                std::swap(async_->pending_checkpoint, checkpoint_buffer_);
+                async_->has_checkpoint = true;
+            }
+            while (segments_.size() + async_->inflight_creations < max_segments_ &&
+                   next_segment_index_ <= maximum_segment_index) {
+                ++next_segment_index_;
+                async_->create_end_index = next_segment_index_;
+                ++async_->inflight_creations;
+            }
+            if (async_->has_checkpoint || async_->create_next_index < async_->create_end_index) {
+                async_->busy = true;
+                async_->cv.notify_one();
+            }
+        }
+        if (do_cp) {
+            checkpoint_ = next;
+            checkpoint_stale_ = false;
+            maintenance_needed_ = false;
+        }
+        return Status::success();
+    }
+
     if (!maintenance_needed_ && segments_.size() >= max_segments_) return Status::success();
     if (const auto st = refill_spare_segments(); !st.ok()) return st;
     if (maintenance_needed_) {
@@ -452,17 +728,31 @@ Status Journal::poll_maintenance() noexcept {
     return Status::success();
 }
 
-Status Journal::write_checkpoint_file(const JournalCheckpoint& checkpoint) noexcept {
-    if (base_path_.empty() || session_key_.empty())
-        return {ErrorCode::unsupported, 0, 0};
-    if (outbound_index_.size() > std::numeric_limits<std::uint32_t>::max())
-        return {ErrorCode::too_large, 0, 0};
-    std::vector<unsigned char> bytes;
-    try {
-        bytes.resize(checkpoint_fixed_size + session_key_.size() + outbound_index_.size() * 16U);
-    } catch (...) {
-        return {ErrorCode::capacity_exceeded, 0, 0};
+Status Journal::flush_maintenance() noexcept {
+    if (fd_ < 0) return Status{ErrorCode::invalid_config, 0, 0};
+    if (const auto st = poll_maintenance(); !st.ok()) return st;
+    if (!async_) return Status::success();
+    std::unique_lock<std::mutex> lock(async_->mu);
+    async_->done_cv.wait(lock, [&] {
+        return !async_->busy && !async_->has_checkpoint && async_->pending_retired.empty() &&
+               async_->create_next_index >= async_->create_end_index;
+    });
+    harvest_async_segments_locked();
+    return async_->sticky_error;
+}
+
+void Journal::serialize_checkpoint(const JournalCheckpoint& checkpoint,
+                                   std::uint32_t min_segment_index,
+                                   std::vector<unsigned char>& bytes) const noexcept {
+    std::size_t kept_count = 0;
+    if (min_segment_index == 0) {
+        kept_count = outbound_index_.size();
+    } else {
+        for (const auto index : outbound_index_) {
+            if (segment_index_from_id(records_[index].id) >= min_segment_index) ++kept_count;
+        }
     }
+    bytes.resize(checkpoint_fixed_size + session_key_.size() + kept_count * 16U);
     std::memcpy(bytes.data(), checkpoint_magic.data(), checkpoint_magic.size());
     put_u32(bytes.data() + 8, 2);
     put_u64(bytes.data() + 16, checkpoint.generation);
@@ -474,45 +764,42 @@ Status Journal::write_checkpoint_file(const JournalCheckpoint& checkpoint) noexc
     put_u32(bytes.data() + 64, checkpoint.first_segment_index);
     put_u64(bytes.data() + 68, checkpoint.lowest_retained_outbound_seq);
     put_u64(bytes.data() + 76, checkpoint.lowest_retained_record_id);
-    put_u32(bytes.data() + 84, static_cast<std::uint32_t>(outbound_index_.size()));
+    put_u32(bytes.data() + 84, static_cast<std::uint32_t>(kept_count));
     put_u32(bytes.data() + 88, static_cast<std::uint32_t>(session_key_.size()));
     put_u32(bytes.data() + 92, checkpoint.epoch);
     put_u64(bytes.data() + 96, checkpoint.completed_inbound_seq);
     std::memcpy(bytes.data() + checkpoint_fixed_size, session_key_.data(), session_key_.size());
     std::size_t offset = checkpoint_fixed_size + session_key_.size();
-    for (const auto index : outbound_index_) {
-        put_u64(bytes.data() + offset, records_[index].seq);
-        put_u64(bytes.data() + offset + 8, records_[index].id);
-        offset += 16;
+    if (min_segment_index == 0) {
+        for (const auto index : outbound_index_) {
+            put_u64(bytes.data() + offset, records_[index].seq);
+            put_u64(bytes.data() + offset + 8, records_[index].id);
+            offset += 16;
+        }
+    } else {
+        for (const auto index : outbound_index_) {
+            if (segment_index_from_id(records_[index].id) < min_segment_index) continue;
+            put_u64(bytes.data() + offset, records_[index].seq);
+            put_u64(bytes.data() + offset + 8, records_[index].id);
+            offset += 16;
+        }
     }
     put_u32(bytes.data() + checkpoint_crc_offset,
         crc32c_with_hole(bytes.data(), bytes.size(), checkpoint_crc_offset, sizeof(std::uint32_t)));
+}
 
-    std::string target;
-    std::string temporary;
+Status Journal::write_checkpoint_file(const JournalCheckpoint& checkpoint,
+                                      std::uint32_t min_segment_index) noexcept {
+    if (base_path_.empty() || session_key_.empty())
+        return {ErrorCode::unsupported, 0, 0};
+    if (outbound_index_.size() > std::numeric_limits<std::uint32_t>::max())
+        return {ErrorCode::too_large, 0, 0};
     try {
-        target = base_path_ + ".ckp";
-        temporary = make_temp_path(target);
+        serialize_checkpoint(checkpoint, min_segment_index, checkpoint_buffer_);
     } catch (...) {
         return {ErrorCode::capacity_exceeded, 0, 0};
     }
-    const int fd = ::open(temporary.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
-    if (fd < 0) return io_status(errno);
-    const auto write_status = write_all(fd, bytes.data(), bytes.size());
-    const int close_result = ::close(fd);
-    if (!write_status.ok() || close_result != 0) {
-        const auto status = write_status.ok() ? io_status(errno) : write_status;
-        (void)::unlink(temporary.c_str());
-        return status;
-    }
-    if (::rename(temporary.c_str(), target.c_str()) != 0) {
-        const int saved = errno;
-        (void)::unlink(temporary.c_str());
-        return io_status(saved);
-    }
-    if (test_hook_.callback != nullptr)
-        test_hook_.callback(JournalFaultPoint::checkpoint_published, test_hook_.context);
-    return Status::success();
+    return flush_checkpoint_bytes_raw(base_path_, checkpoint_buffer_, test_hook_);
 }
 
 Status Journal::append_epoch_audit(std::uint32_t previous_epoch,
@@ -562,6 +849,9 @@ JournalCheckpoint Journal::checkpoint() const noexcept {
 Status Journal::publish_checkpoint(RecordId delivery_cursor,
                                    std::uint64_t replay_cursor) noexcept {
     if (fd_ < 0) return {ErrorCode::invalid_config, 0, 0};
+    if (async_) {
+        if (const auto st = flush_maintenance(); !st.ok()) return st;
+    }
     const auto lowest_id = lowest_retained_record_id_.load(std::memory_order_acquire);
     if (replay_cursor < lowest_retained_outbound_seq_ || replay_cursor > next_outbound_seq_ ||
         replay_cursor < checkpoint_.replay_cursor || delivery_cursor < checkpoint_.delivery_cursor)
@@ -594,6 +884,9 @@ Status Journal::publish_checkpoint(RecordId delivery_cursor,
 
 Status Journal::begin_epoch(std::string_view reason) noexcept {
     if (fd_ < 0) return {ErrorCode::invalid_config, 0, 0};
+    if (async_) {
+        if (const auto st = flush_maintenance(); !st.ok()) return st;
+    }
     if (audit_mapping_ == nullptr || audit_bytes_ != audit_file_size)
         return {ErrorCode::storage_full, 0, 0};
     if (reason.empty() || reason.size() > 256 || reason.find('\0') != std::string_view::npos ||
@@ -726,24 +1019,72 @@ Status Journal::set_retention_floor(std::uint64_t lowest_outbound_seq,
         ? records_.back().id : 0;
     ++next_checkpoint.generation;
 
+    if (async_) {
+        serialize_checkpoint(next_checkpoint, next_first_segment, checkpoint_buffer_);
+        {
+            std::unique_lock<std::mutex> lock(async_->mu);
+            harvest_async_segments_locked();
+            if (!async_->sticky_error.ok()) return async_->sticky_error;
+            if (safe_segments != 0 &&
+                async_->pending_retired.size() + safe_segments > async_->pending_retired.capacity()) {
+                async_->done_cv.wait(lock, [&] {
+                    return async_->pending_retired.empty() || !async_->sticky_error.ok();
+                });
+                if (!async_->sticky_error.ok()) return async_->sticky_error;
+            }
+            std::swap(async_->pending_checkpoint, checkpoint_buffer_);
+            async_->has_checkpoint = true;
+            for (std::size_t i = 0; i < safe_segments; ++i) {
+                used_total_bytes_ -= std::min(used_total_bytes_, segments_[i]->write_offset);
+                async_->pending_retired.push_back(std::move(segments_[i]));
+            }
+            const std::size_t remaining_segments = segments_.size() - safe_segments;
+            while (remaining_segments + async_->inflight_creations < max_segments_ &&
+                   next_segment_index_ <= maximum_segment_index) {
+                ++next_segment_index_;
+                async_->create_end_index = next_segment_index_;
+                ++async_->inflight_creations;
+            }
+            async_->busy = true;
+            async_->cv.notify_one();
+        }
+        checkpoint_ = next_checkpoint;
+        checkpoint_stale_ = false;
+        maintenance_needed_ = false;
+        lowest_retained_outbound_seq_ = lowest_outbound_seq;
+        first_segment_index_ = next_first_segment;
+        lowest_retained_record_id_.store(next_lowest_record_id, std::memory_order_release);
+        if (safe_segments != 0) {
+            const std::uint32_t actual_first = segments_[safe_segments]->index;
+            active_segment_ -= safe_segments;
+            segments_.erase(segments_.begin(), segments_.begin() + static_cast<std::ptrdiff_t>(safe_segments));
+            records_.erase(std::remove_if(records_.begin(), records_.end(), [actual_first](const auto& r) {
+                return segment_index_from_id(r.id) < actual_first;
+            }), records_.end());
+            records_data_ = records_.data();
+            completed_scan_index_ = 0;
+            advance_completed_inbound_cursor();
+            outbound_index_.clear();
+            for (std::size_t i = 0; i < records_.size(); ++i)
+                if (records_[i].kind == RecordKind::outbound && records_[i].epoch == current_epoch_)
+                    outbound_index_.push_back(i);
+            published_record_count_.store(records_.size(), std::memory_order_release);
+            first_segment_index_ = actual_first;
+            const RecordId actual_lowest = records_.empty()
+                ? segment_record_id(actual_first, superblock_size) : records_.front().id;
+            lowest_retained_record_id_.store(actual_lowest, std::memory_order_release);
+            checkpoint_.first_segment_index = actual_first;
+            checkpoint_.lowest_retained_record_id = actual_lowest;
+            checkpoint_.last_record_id = records_.empty() ? 0 : records_.back().id;
+        }
+        return Status::success();
+    }
+
     // Publish the new retention floor before unlinking retired segments so a crash
     // before unlink recovers cleanly with the checkpoint's first_segment_index.
-    if (safe_segments != 0) {
-        // Temporarily build pruned outbound_index view for single accurate checkpoint write.
-        std::vector<std::size_t> kept_outbound;
-        kept_outbound.reserve(outbound_index_.size());
-        for (const auto idx : outbound_index_) {
-            if (segment_index_from_id(records_[idx].id) >= next_first_segment)
-                kept_outbound.push_back(idx);
-        }
-        auto saved_outbound = std::move(outbound_index_);
-        outbound_index_ = std::move(kept_outbound);
-        const auto cp_status = write_checkpoint_file(next_checkpoint);
-        outbound_index_ = std::move(saved_outbound);
-        if (!cp_status.ok()) return cp_status;
-    } else {
-        const auto cp_status = write_checkpoint_file(next_checkpoint);
-        if (!cp_status.ok()) return cp_status;
+    if (const auto cp_status = write_checkpoint_file(
+            next_checkpoint, safe_segments != 0 ? next_first_segment : 0U); !cp_status.ok()) {
+        return cp_status;
     }
 
     checkpoint_ = next_checkpoint;
@@ -759,12 +1100,18 @@ Status Journal::set_retention_floor(std::uint64_t lowest_outbound_seq,
         std::size_t unlinked = 0;
         Status unlink_error{};
         for (std::size_t i = 0; i < safe_segments; ++i) {
-            const auto& segment = segments_[i];
+            auto& segment = segments_[i];
             if (::unlink(segment->path.c_str()) != 0 && errno != ENOENT) {
                 unlink_error = io_status(errno, used_total_bytes_);
                 break;
             }
             used_total_bytes_ -= std::min(used_total_bytes_, segment->write_offset);
+            if (segment.use_count() == 1 &&
+                segment->active_leases.load(std::memory_order_acquire) == 0 &&
+                recycled_segments_.size() < recycled_segments_.capacity()) {
+                segment->close_and_unmap();
+                recycled_segments_.push_back(std::move(segment));
+            }
             ++unlinked;
         }
         if (unlinked != 0) {

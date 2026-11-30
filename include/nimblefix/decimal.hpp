@@ -45,9 +45,40 @@ struct DecimalParseResult {
 
     std::size_t pos = 0;
     bool negative = false;
-    if (text[pos] == '-' || text[pos] == '+') {
-        negative = text[pos] == '-';
+    if (text[0] == '-' || text[0] == '+') {
+        negative = text[0] == '-';
         if (++pos == size) return {};
+    }
+
+    // Fast path: <= 18 remaining chars cannot overflow int64_t or exceed scale 18.
+    if (size - pos <= 18U) {
+        std::uint64_t magnitude = 0;
+        std::size_t digits_start = pos;
+        for (; pos < size; ++pos) {
+            const char ch = text[pos];
+            const unsigned d = static_cast<unsigned>(static_cast<unsigned char>(ch) - static_cast<unsigned char>('0'));
+            if (d <= 9U) {
+                magnitude = magnitude * 10ULL + d;
+                continue;
+            }
+            if (ch != '.') return {};
+            const std::size_t int_digits = pos - digits_start;
+            ++pos;
+            const std::size_t frac_digits = size - pos;
+            if (int_digits + frac_digits == 0) return {};
+            for (; pos < size; ++pos) {
+                const unsigned fd = static_cast<unsigned>(
+                    static_cast<unsigned char>(text[pos]) - static_cast<unsigned char>('0'));
+                if (fd > 9U) return {};
+                magnitude = magnitude * 10ULL + fd;
+            }
+            const std::int64_t coeff = negative ? -static_cast<std::int64_t>(magnitude)
+                                                : static_cast<std::int64_t>(magnitude);
+            return {coeff, static_cast<std::uint8_t>(frac_digits), true};
+        }
+        const std::int64_t coeff = negative ? -static_cast<std::int64_t>(magnitude)
+                                            : static_cast<std::int64_t>(magnitude);
+        return {coeff, 0, true};
     }
 
     constexpr std::uint64_t positive_limit = static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max());

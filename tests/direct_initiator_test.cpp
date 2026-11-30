@@ -1810,6 +1810,92 @@ void test_code_review_n01_n02_n03_n05_regressions() {
     }
 }
 
+void test_zero_side_effect_dry_run_warmup() {
+    TempDir dir;
+    auto cfg = make_config(dir);
+    auto opened = nf::DirectInitiator<fix::Schema, nf::NullInitiatorHandler, LoopbackTransport>::open(cfg);
+    CHECK(opened.ok());
+    if (!opened.ok()) return;
+    auto init = std::move(opened).value();
+
+    // 1. Warmup works even before connect() (while disconnected), with zero state/journal/wire mutation.
+    using WarmShape = nf::Fields<
+        fix::field::ClOrdID, fix::field::Symbol, fix::field::Side,
+        fix::field::TransactTime, fix::field::OrderQty, fix::field::OrdType>;
+    fix::NewOrderSingleFixed<WarmShape, 128> fixed_ord{};
+    CHECK(fixed_ord.cl_ord_id("WARM-FIXED").ok());
+    CHECK(fixed_ord.symbol("AAPL").ok());
+    CHECK(fixed_ord.side('1').ok());
+    CHECK(fixed_ord.transact_time(t0).ok());
+    CHECK(fixed_ord.order_qty(nf::Decimal{100, 0}).ok());
+    CHECK(fixed_ord.ord_type('1').ok());
+
+    const std::string sample_er = make_stream_frame<fix::ExecutionReport>([](auto& w) {
+        w.order_id("WO1").exec_id("WE1").cl_ord_id("WARM-1").exec_type('0')
+         .ord_status('0').symbol("AAPL").side('1')
+         .leaves_qty(nf::Decimal{100, 0}).cum_qty(nf::Decimal{0, 0}).avg_px(nf::Decimal{0, 0});
+    }, "SELL", "BUY", 1, t0);
+
+    CHECK(init.warmup_stream<fix::NewOrderSingle>([](auto& w) {
+        w.cl_ord_id("WARM-0").symbol("AAPL").side('1').transact_time(t0)
+         .order_qty(nf::Decimal{100, 0}).ord_type('1');
+    }, t0).ok());
+    CHECK(init.next_outbound_seq() == 1);
+    CHECK(init.journal().records().empty());
+    CHECK(init.transport().tx_wire.empty());
+
+    // 2. Connect + activate, then run 100 warmup iterations under malloc/mutex/fsync audit!
+    CHECK(init.connect(0, t0).ok());
+    std::string logon_wire;
+    CHECK(init.transport().pop_sent_frame(logon_wire));
+    init.transport().push_from_peer(make_frame(nf::message<"A">().set<98>(0).set<108>(30),
+                                               "SELL", "BUY", 1, t0));
+    CHECK(init.poll_once(1, t0).ok());
+    CHECK(init.is_active());
+
+    const auto seq_before = init.next_outbound_seq();
+    const auto in_before = init.next_inbound_seq();
+    const auto rec_before = init.journal().records().size();
+    CHECK(init.transport().tx_wire.empty());
+
+    // Prime clock cache once before hot-path audit (localtime/gmtime is cached per second).
+    CHECK(init.warmup_stream<fix::NewOrderSingle>([](auto& w) {
+        w.cl_ord_id("PRIME").symbol("AAPL").side('1').transact_time(t1)
+         .order_qty(nf::Decimal{10, 0}).ord_type('1');
+    }).ok());
+
+    g_malloc_calls.store(0, std::memory_order_relaxed);
+    g_mutex_calls.store(0, std::memory_order_relaxed);
+    g_fsync_calls.store(0, std::memory_order_relaxed);
+    g_audit_hot_path.store(true, std::memory_order_release);
+    for (int i = 0; i < 100; ++i) {
+        const auto ws = init.warmup_stream<fix::NewOrderSingle>([](auto& w) {
+            w.cl_ord_id("WARM-HOT").symbol("AAPL").side('1').transact_time(t1)
+             .order_qty(nf::Decimal{10, 0}).ord_type('2').price(nf::Decimal{18525, 2});
+        }, t1);
+        CHECK(ws.ok() && ws.value() > 64U);
+        const auto wf = init.warmup(fixed_ord, t1);
+        CHECK(wf.ok() && wf.value() > 64U);
+        CHECK(init.warmup_inbound(sample_er).ok());
+    }
+    g_audit_hot_path.store(false, std::memory_order_release);
+
+    CHECK(g_malloc_calls.load() == 0);
+    CHECK(g_mutex_calls.load() == 0);
+    CHECK(g_fsync_calls.load() == 0);
+    CHECK(init.next_outbound_seq() == seq_before);
+    CHECK(init.next_inbound_seq() == in_before);
+    CHECK(init.journal().records().size() == rec_before);
+    CHECK(init.transport().tx_wire.empty());
+
+    // Real send immediately after warmup still uses exact expected sequence (seq_before == 2)!
+    const auto real_send = init.send_stream<fix::NewOrderSingle>([](auto& w) {
+        w.cl_ord_id("REAL-AFTER-WARM").symbol("AAPL").side('1').transact_time(t1)
+         .order_qty(nf::Decimal{10, 0}).ord_type('1');
+    }, 2, t1);
+    CHECK(real_send.ok() && real_send.value() == seq_before);
+}
+
 } // namespace
 
 int main() {
@@ -1827,6 +1913,7 @@ int main() {
     test_send_stream_large_spill_invokes_lambda_once();
     test_followup_audit_recovery_and_timeouts();
     test_code_review_n01_n02_n03_n05_regressions();
+    test_zero_side_effect_dry_run_warmup();
     if (failures != 0) {
         std::cerr << failures << " direct initiator test(s) failed\n";
         return 1;

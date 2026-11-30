@@ -32,6 +32,7 @@ struct StorageConfig {
     std::size_t segment_bytes{1024U * 1024U};
     std::size_t max_segments{};
     std::size_t retain_outbound_messages{8192};
+    bool async_maintenance{false};
 };
 
 struct EngineConfig {

@@ -78,6 +78,7 @@ struct SessionConfig {
     // a Driver so they can safely route the connection by session identity.
     // Direct Driver users leave this false and let the Driver authenticate.
     bool logon_preauthenticated{};
+    bool journal_async_maintenance{};
 };
 
 struct DeliveryInfo {
@@ -297,6 +298,28 @@ public:
             &ref, now_ms, wall_time, 0, 0, false);
     }
 
+    // Zero-side-effect dry-run warmup: formats a full FIX frame into internal scratch memory
+    // without advancing MsgSeqNum, touching the Journal, or queueing outbound bytes.
+    template <class Message, class Fn>
+        requires detail::streamable_message<Message>
+    [[nodiscard]] Result<std::size_t> warmup_stream(Fn&& fn, std::string_view wall_time) noexcept {
+        static_assert(!requires { requires Message::is_group_entry; },
+            "repeating group entries cannot be warmed up as standalone FIX messages");
+        auto& ref = fn;
+        return warmup_stream_erased(Message::msg_type,
+            +[](void* ctx, std::span<char> out, const detail::StaticSessionPrefix& prefix,
+                std::uint64_t seq, std::string_view wt,
+                std::optional<std::uint64_t> last_proc,
+                detail::StreamBuffer::GrowFn grow_fn, void* grow_ctx) noexcept -> Result<std::size_t> {
+                return encode_session_stream<Message>(
+                    out, prefix, seq, wt, last_proc,
+                    *static_cast<std::remove_reference_t<Fn>*>(ctx), grow_fn, grow_ctx);
+            },
+            &ref, wall_time);
+    }
+
+    [[nodiscard]] Status warmup_inbound(std::string_view sample_frame) noexcept;
+
     // Performs at most byte_budget bytes of transport work. Short writes retain
     // their offset; would_block leaves the queue unchanged.
     [[nodiscard]] Status flush(WriteFn write, void* context, std::uint64_t now_ms,
@@ -339,6 +362,8 @@ private:
         StreamEncodeFn encode_fn, void* encode_ctx,
         std::uint64_t now_ms, std::string_view wall_time, RecordId dependency,
         std::size_t dependency_ordinal, bool recovery) noexcept;
+    [[nodiscard]] Result<std::size_t> warmup_stream_erased(std::string_view msg_type,
+        StreamEncodeFn encode_fn, void* encode_ctx, std::string_view wall_time) noexcept;
     // Two-phase proactor send helpers (used by EngineRuntime io_uring backend).
     [[nodiscard]] Result<std::size_t> stage_tx(std::span<char> buffer, std::uint64_t now_ms) noexcept;
     [[nodiscard]] Status commit_tx_written(std::size_t bytes_written, std::uint64_t now_ms) noexcept;

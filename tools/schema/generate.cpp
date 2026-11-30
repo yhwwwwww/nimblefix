@@ -123,7 +123,9 @@ std::string base_field_check(std::string_view fc) {
     return "::nimblefix::detail::check_mvs(f, false)";
 }
 
-std::string render_header(const Schema& schema, std::string_view ns_arg) {
+std::string render_header(const Schema& schema,
+                          std::string_view ns_arg,
+                          const LogObservations* log_obs = nullptr) {
     const auto ns_parts = validate_namespace(ns_arg);
     std::string ns;
     for (std::size_t i = 0; i < ns_parts.size(); ++i) {
@@ -607,7 +609,9 @@ std::string render_header(const Schema& schema, std::string_view ns_arg) {
     emit("    std::string_view msg_type, std::size_t msg_type_offset,");
     emit("    std::span<const ::nimblefix::FieldView> fields,");
     emit("    ::nimblefix::ValidationLevel level,");
-    emit("    ::nimblefix::detail::ParsedFieldIndex* out_index) noexcept;");
+    emit("    ::nimblefix::detail::ParsedFieldIndex* out_index,");
+    emit("    bool check_session_tags,");
+    emit("    bool ascii_verified) noexcept;");
     emit("} // namespace detail_validate");
     emit("");
     emit("inline constexpr ::nimblefix::SchemaDescriptor schema_descriptor{");
@@ -776,12 +780,7 @@ std::string render_header(const Schema& schema, std::string_view ns_arg) {
     emit("} // namespace detail_stream");
     emit("");
 
-    // detail_validate
-    auto scalar_check_expr = [&](const FieldDef& f) -> std::string {
-        if (!f.enum_values.empty()) return "check_field_" + std::to_string(f.number) + "(f, level)";
-        return base_field_check(fix_field_classes().at(f.field_type));
-    };
-
+    // detail_validate: Expected-Order + O(1) consteval LUT single-pass validator
     auto level_len_data_pairs = [&](const std::vector<MemberDef>& ms) {
         std::vector<std::pair<std::uint32_t, std::uint32_t>> res;
         std::set<std::pair<std::uint32_t, std::uint32_t>> seen_p;
@@ -808,25 +807,62 @@ std::string render_header(const Schema& schema, std::string_view ns_arg) {
     const std::vector<MemberDef> empty_ms;
     const auto& header_members = schema.expanded_components.contains("Header") ? schema.expanded_components.at("Header") : empty_ms;
     const auto& trailer_members = schema.expanded_components.contains("Trailer") ? schema.expanded_components.at("Trailer") : empty_ms;
-    std::set<std::uint32_t> header_scalar_tags, header_all_tags, trailer_scalar_tags, trailer_all_tags;
-    std::vector<std::tuple<std::uint32_t, std::size_t, bool>> header_groups, trailer_groups;
-    std::vector<const FieldDef*> env_scalars;
-    std::vector<bool> env_scalar_required;
-    std::set<std::uint32_t> env_scalar_seen;
+
+    auto session_tag_index = [](std::uint32_t t) noexcept -> int {
+        switch (t) {
+        case 8u: return 0;
+        case 9u: return 1;
+        case 35u: return 2;
+        case 49u: return 3;
+        case 56u: return 4;
+        case 34u: return 5;
+        case 52u: return 6;
+        case 43u: return 7;
+        case 122u: return 8;
+        case 369u: return 9;
+        case 1128u: return 10;
+        case 10u: return 11;
+        default: return -1;
+        }
+    };
+
+    std::set<std::uint32_t> header_all_tags, trailer_all_tags;
     std::vector<MemberDef> env_all_members;
+    struct EnvMemberSpec {
+        std::uint32_t tag{};
+        bool is_group{};
+        const FieldDef* field{};
+        std::size_t group_idx{};
+        bool is_trailer{};
+        bool required{};
+    };
+    std::vector<EnvMemberSpec> env_specs;
+    std::set<std::uint32_t> env_seen_tags;
+    std::uint16_t req_sess_mask = 0;
+    std::vector<std::pair<std::uint16_t, std::uint16_t>> req_sess_list;
+    const FieldDef* appl_ver_field = nullptr;
+
     for (const auto& m : header_members) {
         const auto& fd = schema.fields_by_name.at(m.field_name);
         const std::uint32_t t = fd.number;
         header_all_tags.insert(t);
         env_all_members.push_back(m);
         if (m.kind == "field") {
-            header_scalar_tags.insert(t);
-            if (!session_or_frame_tags().contains(t) && env_scalar_seen.insert(t).second) {
-                env_scalars.push_back(&fd);
-                env_scalar_required.push_back(m.required);
+            const int sidx = session_tag_index(t);
+            if (sidx >= 0) {
+                if (t == 1128u) appl_ver_field = &fd;
+                if (m.required && sidx < 11) {
+                    const auto bit = static_cast<std::uint16_t>(1u << sidx);
+                    if ((req_sess_mask & bit) == 0) {
+                        req_sess_mask |= bit;
+                        req_sess_list.emplace_back(static_cast<std::uint16_t>(t), bit);
+                    }
+                }
+            } else if (env_seen_tags.insert(t).second) {
+                env_specs.push_back({t, false, &fd, 0, false, m.required});
             }
-        } else {
-            header_groups.emplace_back(t, group_indexes.at(make_group_key(make_group_key, m)), m.required);
+        } else if (!session_or_frame_tags().contains(t) && env_seen_tags.insert(t).second) {
+            env_specs.push_back({t, true, nullptr, group_indexes.at(make_group_key(make_group_key, m)), false, m.required});
         }
     }
     for (const auto& m : trailer_members) {
@@ -835,82 +871,156 @@ std::string render_header(const Schema& schema, std::string_view ns_arg) {
         trailer_all_tags.insert(t);
         env_all_members.push_back(m);
         if (m.kind == "field") {
-            trailer_scalar_tags.insert(t);
-            if (!session_or_frame_tags().contains(t) && env_scalar_seen.insert(t).second) {
-                env_scalars.push_back(&fd);
-                env_scalar_required.push_back(m.required);
+            const int sidx = session_tag_index(t);
+            if (sidx >= 0) {
+                if (m.required && t == 10u) {
+                    constexpr std::uint16_t bit10 = static_cast<std::uint16_t>(1u << 11);
+                    if ((req_sess_mask & bit10) == 0) {
+                        req_sess_mask |= bit10;
+                        req_sess_list.emplace_back(10u, bit10);
+                    }
+                }
+            } else if (env_seen_tags.insert(t).second) {
+                env_specs.push_back({t, false, &fd, 0, true, m.required});
             }
-        } else {
-            trailer_groups.emplace_back(t, group_indexes.at(make_group_key(make_group_key, m)), m.required);
+        } else if (!session_or_frame_tags().contains(t) && env_seen_tags.insert(t).second) {
+            env_specs.push_back({t, true, nullptr, group_indexes.at(make_group_key(make_group_key, m)), true, m.required});
         }
     }
 
-    // For mega-dictionaries (>128 distinct repeating group trees, e.g. full unpruned FIX 5.0 SP2),
-    // generate dedicated single-pass fast validators for all session/admin messages and latency-critical
-    // trading, quoting, and market-data messages, while delegating rare post-trade/reference-data
-    // messages to the table-driven descriptor validator (validate_schema_message_for_type_slow).
-    static const std::set<std::string_view> kCoreFastAppMsgTypes{
-        "D", "8", "F", "G", "9", "H", "q", "r", "s", "AB", "AC",
-        "S", "R", "Z", "i", "b", "V", "W", "X", "Y",
-    };
-    const bool selective_fast_validate = group_keys.size() > 128;
-    std::vector<bool> fast_msg_enabled(messages.size(), true);
+    const auto env_ld_pairs = level_len_data_pairs(env_all_members);
+    std::set<std::uint32_t> env_ld_tags;
+    for (const auto& [lt, dt] : env_ld_pairs) {
+        env_ld_tags.insert(lt);
+        env_ld_tags.insert(dt);
+    }
+
+    // Check compile eligibility (<= 1024 members per message/group and <= 128 non-session envelope members).
+    const bool env_fits = env_specs.size() <= 128;
+    std::vector<bool> group_fits(group_keys.size(), true);
+    for (std::size_t gi : group_emit_order) {
+        const auto& gm = group_by_key.at(group_keys[gi])->members;
+        if (gm.size() > 1024) {
+            group_fits[gi] = false;
+            continue;
+        }
+        for (const auto& m : gm) {
+            if (m.kind == "group" && !group_fits[group_indexes.at(make_group_key(make_group_key, m))]) {
+                group_fits[gi] = false;
+                break;
+            }
+        }
+    }
+    bool env_groups_fit = env_fits;
+    for (const auto& es : env_specs) {
+        if (es.is_group && !group_fits[es.group_idx]) env_groups_fit = false;
+    }
+
+    std::vector<bool> fast_msg_enabled(messages.size(), env_groups_fit);
     bool has_slow_messages = false;
-    if (selective_fast_validate) {
-        for (std::size_t idx = 0; idx < messages.size(); ++idx) {
-            const MessageDef* m = messages[idx];
-            const bool keep = (m->category == "admin") || kCoreFastAppMsgTypes.contains(m->msg_type);
-            fast_msg_enabled[idx] = keep;
-            if (!keep) has_slow_messages = true;
+    for (std::size_t idx = 0; idx < messages.size(); ++idx) {
+        if (!fast_msg_enabled[idx]) {
+            has_slow_messages = true;
+            continue;
         }
-    }
-
-    std::vector<bool> fast_group_enabled(group_keys.size(), !selective_fast_validate);
-    if (selective_fast_validate) {
-        auto mark_group_tree = [&](auto&& self, std::size_t gi) -> void {
-            if (fast_group_enabled[gi]) return;
-            fast_group_enabled[gi] = true;
-            for (const auto& m : group_by_key.at(group_keys[gi])->members) {
-                if (m.kind == "group") {
-                    self(self, group_indexes.at(make_group_key(make_group_key, m)));
-                }
-            }
-        };
-        for (const auto& [_t, gi, _req] : header_groups) mark_group_tree(mark_group_tree, gi);
-        for (const auto& [_t, gi, _req] : trailer_groups) mark_group_tree(mark_group_tree, gi);
-        for (std::size_t idx = 0; idx < messages.size(); ++idx) {
-            if (!fast_msg_enabled[idx]) continue;
-            for (const auto& m : schema.expanded_messages.at(messages[idx]->name)) {
-                if (m.kind == "group") {
-                    mark_group_tree(mark_group_tree, group_indexes.at(make_group_key(make_group_key, m)));
-                }
+        const auto& mm = schema.expanded_messages.at(messages[idx]->name);
+        if (mm.size() > 1024) {
+            fast_msg_enabled[idx] = false;
+            has_slow_messages = true;
+            continue;
+        }
+        for (const auto& m : mm) {
+            if (m.kind == "group" && !group_fits[group_indexes.at(make_group_key(make_group_key, m))]) {
+                fast_msg_enabled[idx] = false;
+                has_slow_messages = true;
+                break;
             }
         }
     }
 
-    std::set<std::uint32_t> fast_enum_tags;
-    for (const FieldDef* ef : env_scalars) {
-        if (!ef->enum_values.empty()) fast_enum_tags.insert(ef->number);
+    // Classify scalar checks into inline CheckKinds, deduplicated 128-bit ASCII masks, or custom functions.
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> ascii_masks;
+    std::map<std::pair<std::uint64_t, std::uint64_t>, std::uint16_t> ascii_mask_map;
+    std::vector<const FieldDef*> custom_fn_fields;
+    std::map<std::uint32_t, std::uint16_t> custom_fn_map;
+
+    auto classify_scalar = [&](const FieldDef& f) -> std::pair<std::string, std::uint16_t> {
+        const std::string& fc = fix_field_classes().at(f.field_type);
+        if (f.enum_values.empty()) {
+            if (fc == "text") return {"::nimblefix::detail::CompiledCheckKind::text", 0};
+            if (fc == "character") return {"::nimblefix::detail::CompiledCheckKind::char_any", 0};
+            if (fc == "boolean") return {"::nimblefix::detail::CompiledCheckKind::boolean_yn", 0};
+            if (fc == "signed_integer") return {"::nimblefix::detail::CompiledCheckKind::int64_any", 0};
+            if (fc == "unsigned_integer") return {"::nimblefix::detail::CompiledCheckKind::uint64_any", 0};
+            if (fc == "day_of_month") return {"::nimblefix::detail::CompiledCheckKind::day_of_month", 0};
+            if (fc == "tag_number") return {"::nimblefix::detail::CompiledCheckKind::tag_number", 0};
+            if (fc == "decimal") return {"::nimblefix::detail::CompiledCheckKind::decimal", 0};
+            if (fc == "utc_timestamp") return {"::nimblefix::detail::CompiledCheckKind::utc_timestamp", 0};
+            if (fc == "utc_date" || fc == "local_market_date") return {"::nimblefix::detail::CompiledCheckKind::utc_date", 0};
+            if (fc == "utc_time") return {"::nimblefix::detail::CompiledCheckKind::utc_time", 0};
+            if (fc == "month_year") return {"::nimblefix::detail::CompiledCheckKind::month_year", 0};
+            if (fc == "binary_data") return {"::nimblefix::detail::CompiledCheckKind::binary_data", 0};
+            if (fc == "multiple_char_value") return {"::nimblefix::detail::CompiledCheckKind::mcv_any", 0};
+            return {"::nimblefix::detail::CompiledCheckKind::mvs_any", 0};
+        }
+
+        if (fc == "character" || fc == "text" || fc == "signed_integer") {
+            bool all_1char_ascii = true;
+            std::uint64_t lo = 0, hi = 0;
+            for (const auto& [e, _d] : f.enum_values) {
+                if (e.size() != 1) { all_1char_ascii = false; break; }
+                const auto uc = static_cast<unsigned char>(e[0]);
+                if (uc >= 128U) { all_1char_ascii = false; break; }
+                if (fc == "signed_integer" && (uc < '0' || uc > '9')) { all_1char_ascii = false; break; }
+                if (uc < 64U) lo |= (std::uint64_t{1} << uc);
+                else hi |= (std::uint64_t{1} << (uc - 64U));
+            }
+            if (all_1char_ascii) {
+                const std::pair<std::uint64_t, std::uint64_t> key{lo, hi};
+                std::uint16_t midx = 0;
+                if (const auto it = ascii_mask_map.find(key); it != ascii_mask_map.end()) {
+                    midx = it->second;
+                } else {
+                    midx = static_cast<std::uint16_t>(ascii_masks.size());
+                    ascii_masks.push_back(key);
+                    ascii_mask_map.emplace(key, midx);
+                }
+                if (fc == "character") return {"::nimblefix::detail::CompiledCheckKind::char_ascii_mask", midx};
+                if (fc == "text") return {"::nimblefix::detail::CompiledCheckKind::text_ascii_mask", midx};
+                return {"::nimblefix::detail::CompiledCheckKind::int_ascii_mask", midx};
+            }
+        }
+
+        if (const auto it = custom_fn_map.find(f.number); it != custom_fn_map.end()) {
+            return {"::nimblefix::detail::CompiledCheckKind::custom_fn", it->second};
+        }
+        const auto fn_idx = static_cast<std::uint16_t>(custom_fn_fields.size());
+        custom_fn_fields.push_back(&f);
+        custom_fn_map.emplace(f.number, fn_idx);
+        return {"::nimblefix::detail::CompiledCheckKind::custom_fn", fn_idx};
+    };
+
+    // Pre-pass to populate ascii_masks & custom_fn_fields deterministically across envelope, groups, and messages.
+    if (appl_ver_field != nullptr) (void)classify_scalar(*appl_ver_field);
+    for (const auto& es : env_specs) {
+        if (!es.is_group) (void)classify_scalar(*es.field);
     }
     for (std::size_t gi = 0; gi < group_keys.size(); ++gi) {
-        if (!fast_group_enabled[gi]) continue;
+        if (!group_fits[gi]) continue;
         for (const auto& m : group_by_key.at(group_keys[gi])->members) {
-            if (m.kind != "field") continue;
-            const auto& fd = schema.fields_by_name.at(m.field_name);
-            if (!fd.enum_values.empty()) fast_enum_tags.insert(fd.number);
+            if (m.kind == "field") (void)classify_scalar(schema.fields_by_name.at(m.field_name));
         }
     }
     for (std::size_t idx = 0; idx < messages.size(); ++idx) {
         if (!fast_msg_enabled[idx]) continue;
         for (const auto& m : schema.expanded_messages.at(messages[idx]->name)) {
-            if (m.kind != "field") continue;
-            const auto& fd = schema.fields_by_name.at(m.field_name);
-            if (!fd.enum_values.empty()) fast_enum_tags.insert(fd.number);
+            if (m.kind == "field" && !session_or_frame_tags().contains(schema.fields_by_name.at(m.field_name).number))
+                (void)classify_scalar(schema.fields_by_name.at(m.field_name));
         }
     }
 
-    for (const FieldDef* f : fields) {
-        if (f->enum_values.empty() || !fast_enum_tags.contains(f->number)) continue;
+    // Emit custom scalar + enum check functions only for multi-char / MVS / non-ASCII enums.
+    for (const FieldDef* f : custom_fn_fields) {
         const std::string& fc = fix_field_classes().at(f->field_type);
         std::vector<unsigned char> e1;
         std::vector<unsigned> e2;
@@ -974,469 +1084,426 @@ std::string render_header(const Schema& schema, std::string_view ns_arg) {
         } else {
             enum_call = "enum_ok_" + std::to_string(f->number) + "(f.value)";
         }
+        const std::string base_chk = (fc == "text")
+            ? "(ascii_verified ? ::nimblefix::Status::success() : ::nimblefix::detail::check_text(f))"
+            : base_field_check(fc);
         emit("[[nodiscard]] inline ::nimblefix::Status check_field_" + std::to_string(f->number) +
-             "(const ::nimblefix::FieldView& f, ::nimblefix::ValidationLevel level) noexcept { "
-             "if (const auto st = " + base_field_check(fc) + "; !st.ok()) return st; "
+             "(const ::nimblefix::FieldView& f, ::nimblefix::ValidationLevel level, bool ascii_verified) noexcept { "
+             "(void)ascii_verified; "
+             "if (const auto st = " + base_chk + "; !st.ok()) return st; "
              "if (level == ::nimblefix::ValidationLevel::strict && !" + enum_call +
              ") return {::nimblefix::ErrorCode::invalid_value, static_cast<int>(f.tag), f.offset}; "
              "return ::nimblefix::Status::success(); }");
     }
 
-    auto emit_tag_pred = [&](const std::string& fn_name, const std::set<std::uint32_t>& tags) {
-        if (tags.empty()) {
-            emit("[[nodiscard]] inline bool " + fn_name + "(std::uint32_t) noexcept { return false; }");
-            return;
+    if (!ascii_masks.empty()) {
+        emit("inline constexpr std::array<::nimblefix::detail::AsciiEnumMask, " + std::to_string(ascii_masks.size()) + "> compiled_ascii_masks{{");
+        for (const auto& [lo, hi] : ascii_masks) {
+            emit("    {" + hex_u64(lo) + ", " + hex_u64(hi) + "},");
         }
-        std::string cases;
-        for (std::uint32_t t : tags) {
-            if (!cases.empty()) cases.push_back(' ');
-            cases += "case " + std::to_string(t) + "u:";
+        emit("}};");
+    }
+    if (!custom_fn_fields.empty()) {
+        emit("inline constexpr std::array<::nimblefix::detail::CompiledCustomCheckFn, " + std::to_string(custom_fn_fields.size()) + "> compiled_custom_fns{{");
+        for (const FieldDef* f : custom_fn_fields) {
+            emit("    &check_field_" + std::to_string(f->number) + ",");
         }
-        emit("[[nodiscard]] inline bool " + fn_name + "(std::uint32_t tag) noexcept { switch (tag) { " + cases + " return true; default: return false; } }");
+        emit("}};");
+    }
+
+    auto emit_tag_map = [&](const std::string& sym,
+                            const std::vector<std::pair<std::uint32_t, std::int16_t>>& sorted_entries,
+                            bool zero_base,
+                            std::uint32_t max_window) -> std::string {
+        if (sorted_entries.empty()) {
+            return "::nimblefix::detail::CompiledTagMap{0u, {}, {}}";
+        }
+        const std::uint32_t base_tag = zero_base ? 0u : sorted_entries.front().first;
+        std::vector<std::pair<std::uint32_t, std::int16_t>> in_win, ovf;
+        std::uint32_t max_in = base_tag;
+        for (const auto& p : sorted_entries) {
+            if (p.first >= base_tag && (p.first - base_tag) < max_window) {
+                in_win.push_back(p);
+                if (p.first > max_in) max_in = p.first;
+            } else {
+                ovf.push_back(p);
+            }
+        }
+        std::string lut_span_expr = "{}";
+        if (!in_win.empty()) {
+            const std::size_t lut_len = static_cast<std::size_t>(max_in - base_tag) + 1U;
+            emit("inline constexpr std::array<::nimblefix::detail::TagCodePair, " + std::to_string(in_win.size()) + "> " + sym + "_pairs{{");
+            std::string line = "   ";
+            for (std::size_t i = 0; i < in_win.size(); ++i) {
+                if (i != 0 && (i % 10 == 0)) {
+                    emit(line);
+                    line = "   ";
+                }
+                line += " {" + std::to_string(in_win[i].first) + "u, " + std::to_string(in_win[i].second) + "},";
+            }
+            emit(line);
+            emit("}};");
+            emit("inline constexpr auto " + sym + "_lut = ::nimblefix::detail::build_offset_tag_lut<" +
+                 std::to_string(lut_len) + "u>(" + std::to_string(base_tag) + "u, " + sym + "_pairs);");
+            lut_span_expr = "std::span<const std::int16_t>{" + sym + "_lut}";
+        }
+        std::string ovf_span_expr = "{}";
+        if (!ovf.empty()) {
+            emit("inline constexpr std::array<::nimblefix::detail::TagCodePair, " + std::to_string(ovf.size()) + "> " + sym + "_ovf{{");
+            std::string line = "   ";
+            for (std::size_t i = 0; i < ovf.size(); ++i) {
+                if (i != 0 && (i % 10 == 0)) {
+                    emit(line);
+                    line = "   ";
+                }
+                line += " {" + std::to_string(ovf[i].first) + "u, " + std::to_string(ovf[i].second) + "},";
+            }
+            emit(line);
+            emit("}};");
+            ovf_span_expr = "std::span<const ::nimblefix::detail::TagCodePair>{" + sym + "_ovf}";
+        }
+        return "::nimblefix::detail::CompiledTagMap{" + std::to_string(base_tag) + "u, " + lut_span_expr + ", " + ovf_span_expr + "}";
     };
 
-    emit_tag_pred("is_header_scalar_tag", header_scalar_tags);
-    emit_tag_pred("is_header_tag", header_all_tags);
-    emit_tag_pred("is_trailer_scalar_tag", trailer_scalar_tags);
-    emit_tag_pred("is_trailer_tag", trailer_all_tags);
+    // Header & Trailer tag maps + envelope members & LD pairs
+    std::vector<std::pair<std::uint32_t, std::int16_t>> hdr_entries, trl_entries;
+    for (std::uint32_t t : header_all_tags) hdr_entries.emplace_back(t, 0);
+    for (std::uint32_t t : trailer_all_tags) trl_entries.emplace_back(t, 0);
+    const std::string hdr_map_expr = emit_tag_map("hdr_tag_map", hdr_entries, false, 256u);
+    const std::string trl_map_expr = emit_tag_map("trl_tag_map", trl_entries, false, 256u);
 
-    if (env_scalars.empty()) {
-        emit("[[nodiscard]] inline int envelope_scalar_index(std::uint32_t) noexcept { return -1; }");
-        emit("[[nodiscard]] inline ::nimblefix::Status check_envelope_scalar(const ::nimblefix::FieldView&, ::nimblefix::ValidationLevel) noexcept { return ::nimblefix::Status::success(); }");
-    } else {
-        emit("[[nodiscard]] inline int envelope_scalar_index(std::uint32_t tag) noexcept {");
-        emit("    switch (tag) {");
-        for (std::size_t ei = 0; ei < env_scalars.size(); ++ei) {
-            emit("    case " + std::to_string(env_scalars[ei]->number) + "u: return " + std::to_string(ei) + ";");
+    if (!env_specs.empty() && env_fits) {
+        emit("inline constexpr std::array<::nimblefix::detail::CompiledEnvelopeMember, " + std::to_string(env_specs.size()) + "> compiled_env_members{{");
+        for (const auto& es : env_specs) {
+            if (!es.is_group) {
+                const auto [ck, aux] = classify_scalar(*es.field);
+                emit("    {" + std::to_string(es.tag) + "u, " + ck + ", " +
+                     (es.is_trailer ? "true" : "false") + ", " +
+                     (env_ld_tags.contains(es.tag) ? "true" : "false") + ", " +
+                     std::to_string(aux) + "u},");
+            } else {
+                emit("    {" + std::to_string(es.tag) + "u, ::nimblefix::detail::CompiledCheckKind::group, " +
+                     (es.is_trailer ? "true" : "false") + ", false, " +
+                     std::to_string(es.group_idx) + "u},");
+            }
         }
-        emit("    default: return -1;");
-        emit("    }");
-        emit("}");
-        emit("[[gnu::noinline, gnu::cold]] [[nodiscard]] inline ::nimblefix::Status check_envelope_scalar(const ::nimblefix::FieldView& f, ::nimblefix::ValidationLevel level) noexcept {");
-        emit("    (void)level;");
-        emit("    switch (f.tag) {");
-        for (const FieldDef* ef : env_scalars) {
-            emit("    case " + std::to_string(ef->number) + "u: return " + scalar_check_expr(*ef) + ";");
-        }
-        emit("    default: return ::nimblefix::Status::success();");
-        emit("    }");
-        emit("}");
-    }
-    const auto env_ld_pairs = level_len_data_pairs(env_all_members);
-    std::set<std::uint32_t> env_ld_tags;
-    for (const auto& [lt, dt] : env_ld_pairs) {
-        env_ld_tags.insert(lt);
-        env_ld_tags.insert(dt);
+        emit("}};");
     }
     if (!env_ld_pairs.empty()) {
-        emit("[[gnu::noinline, gnu::cold]] [[nodiscard]] inline ::nimblefix::Status check_envelope_len_data(std::span<const ::nimblefix::FieldView> fields) noexcept {");
+        emit("inline constexpr std::array<::nimblefix::LengthDataPair, " + std::to_string(env_ld_pairs.size()) + "> compiled_env_ld_pairs{{");
         for (const auto& [lt, dt] : env_ld_pairs) {
-            emit("    int ld_len_" + std::to_string(lt) + " = -1, ld_data_" + std::to_string(dt) + " = -1;");
+            emit("    {" + std::to_string(lt) + "u, " + std::to_string(dt) + "u},");
         }
-        emit("    for (std::size_t i = 0; i < fields.size(); ++i) {");
-        emit("        switch (fields[i].tag) {");
-        for (const auto& [lt, dt] : env_ld_pairs) {
-            emit("        case " + std::to_string(lt) + "u: if (ld_len_" + std::to_string(lt) + " < 0) ld_len_" + std::to_string(lt) + " = static_cast<int>(i); break;");
-            emit("        case " + std::to_string(dt) + "u: if (ld_data_" + std::to_string(dt) + " < 0) ld_data_" + std::to_string(dt) + " = static_cast<int>(i); break;");
-        }
-        emit("        default: break;");
-        emit("        }");
-        emit("    }");
-        for (const auto& [lt, dt] : env_ld_pairs) {
-            emit("    if (const auto st = ::nimblefix::detail::check_len_data_pair(fields, " + std::to_string(lt) + "u, ld_len_" + std::to_string(lt) + ", ld_data_" + std::to_string(dt) + "); !st.ok()) return st;");
-        }
-        emit("    return ::nimblefix::Status::success();");
-        emit("}");
+        emit("}};");
     }
 
-    // Leaf-first group validators
-    for (std::size_t g_idx : group_emit_order) {
-        if (!fast_group_enabled[g_idx]) continue;
-        const MemberDef* g = group_by_key.at(group_keys[g_idx]);
+    // Collect recursive leaf tags per group so post-group message transitions can be learned from FIX logs.
+    std::vector<std::set<std::uint32_t>> group_all_tags(group_keys.size());
+    for (std::size_t gi : group_emit_order) {
+        for (const auto& m : group_by_key.at(group_keys[gi])->members) {
+            const std::uint32_t t = schema.fields_by_name.at(m.field_name).number;
+            group_all_tags[gi].insert(t);
+            if (m.kind == "group") {
+                const std::size_t cg = group_indexes.at(make_group_key(make_group_key, m));
+                group_all_tags[gi].insert(group_all_tags[cg].begin(), group_all_tags[cg].end());
+            }
+        }
+    }
+
+    // Emit compiled group plans
+    std::vector<std::string> group_plan_exprs(group_keys.size(), "{}");
+    for (std::size_t gi = 0; gi < group_keys.size(); ++gi) {
+        if (!group_fits[gi]) continue;
+        const MemberDef* g = group_by_key.at(group_keys[gi]);
         const auto& gm = g->members;
         const std::uint32_t count_tag = schema.fields_by_name.at(g->field_name).number;
-        const auto& delim_m = gm[0];
-        const std::uint32_t delim_tag = schema.fields_by_name.at(delim_m.field_name).number;
-        std::set<std::uint32_t> g_tags;
-        for (const auto& m : gm) g_tags.insert(schema.fields_by_name.at(m.field_name).number);
-        emit_tag_pred("group_contains_" + std::to_string(g_idx), g_tags);
-
-        const std::size_t seen_words = std::max<std::size_t>(1, (gm.size() + 63) / 64);
+        const std::uint32_t delim_tag = schema.fields_by_name.at(gm[0].field_name).number;
         const auto ld_pairs = level_len_data_pairs(gm);
-        std::set<std::uint32_t> ld_len_set, ld_data_set;
-        for (const auto& [lt, dt] : ld_pairs) { ld_len_set.insert(lt); ld_data_set.insert(dt); }
-        std::map<std::size_t, std::vector<std::pair<std::size_t, std::uint32_t>>> req_by_word;
-        for (std::size_t mi = 0; mi < gm.size(); ++mi) {
-            if (gm[mi].required) {
-                req_by_word[mi / 64].emplace_back(mi % 64, schema.fields_by_name.at(gm[mi].field_name).number);
-            }
+        std::map<std::uint32_t, std::pair<std::uint8_t, std::uint16_t>> ld_info;
+        for (std::size_t p = 0; p < ld_pairs.size() && p < 32U; ++p) {
+            ld_info[ld_pairs[p].first] = {1u, static_cast<std::uint16_t>(p)};
+            ld_info[ld_pairs[p].second] = {2u, static_cast<std::uint16_t>(p)};
         }
 
-        const std::string grp_attr = gm.size() > 8 ? "[[gnu::noinline]] [[nodiscard]]" : "[[nodiscard]]";
-        emit(grp_attr + " inline ::nimblefix::Status validate_group_" + std::to_string(g_idx) + "(");
-        emit("    std::span<const ::nimblefix::FieldView> fields,");
-        emit("    std::size_t& cursor,");
-        emit("    ::nimblefix::ValidationLevel level,");
-        emit("    ::nimblefix::detail::FastAncestorStack& ancestors,");
-        emit("    ::nimblefix::Status& first_content_err,");
-        emit("    std::size_t depth) noexcept {");
-        emit("    (void)level; (void)ancestors; (void)first_content_err;");
-        emit("    if (depth > ::nimblefix::detail::max_schema_group_depth || cursor >= fields.size())");
-        emit("        return {::nimblefix::ErrorCode::invalid_value, 0, cursor};");
-        emit("    std::uint64_t count{};");
-        emit("    if (!::nimblefix::detail::parse_unsigned(fields[cursor].value, count) || count > fields.size() - cursor - 1)");
-        emit("        return {::nimblefix::ErrorCode::invalid_value, " + std::to_string(count_tag) + ", fields[cursor].offset};");
-        emit("    ++cursor;");
-        emit("    for (std::uint64_t entry_i = 0; entry_i < count; ++entry_i) {");
-        emit("        if (cursor >= fields.size() || fields[cursor].tag != " + std::to_string(delim_tag) + "u)");
-        emit("            return {::nimblefix::ErrorCode::invalid_value, " + std::to_string(delim_tag) + ", cursor < fields.size() ? fields[cursor].offset : 0};");
-        if (seen_words == 1) emit("        std::uint64_t seen = 1ULL; (void)seen;");
-        else emit("        std::uint64_t seen[" + std::to_string(seen_words) + "]{}; seen[0] = 1ULL; (void)seen;");
-        emit("        ::nimblefix::Status entry_dup_err{};");
-        emit("        ::nimblefix::Status entry_scalar_err{};");
-        emit("        ::nimblefix::Status entry_unknown_err{};");
-        if (!ld_pairs.empty()) {
-            emit("        bool has_ld = false;");
-            for (const auto& [lt, dt] : ld_pairs) {
-                emit("        int ld_len_" + std::to_string(lt) + " = -1, ld_data_" + std::to_string(dt) + " = -1;");
-            }
-        }
-        if (delim_m.kind == "field") {
-            const auto& df = schema.fields_by_name.at(delim_m.field_name);
-            emit("        if (level != ::nimblefix::ValidationLevel::structure) {");
-            emit("            const auto& f = fields[cursor];");
-            emit("            if (const auto st = " + scalar_check_expr(df) + "; !st.ok()) entry_scalar_err = st;");
-            if (ld_len_set.contains(df.number)) emit("            ld_len_" + std::to_string(df.number) + " = static_cast<int>(cursor); has_ld = true;");
-            if (ld_data_set.contains(df.number)) emit("            ld_data_" + std::to_string(df.number) + " = static_cast<int>(cursor); has_ld = true;");
-            emit("        }");
-            emit("        ++cursor;");
-        } else {
-            const std::size_t ng = group_indexes.at(make_group_key(make_group_key, delim_m));
-            emit("        if (ancestors.count < ::nimblefix::detail::FastAncestorStack::max_depth) ancestors.predicates[ancestors.count++] = &group_contains_" + std::to_string(g_idx) + ";");
-            emit("        const auto dgst = validate_group_" + std::to_string(ng) + "(fields, cursor, level, ancestors, entry_scalar_err, depth + 1);");
-            emit("        if (ancestors.count > 0) --ancestors.count;");
-            emit("        if (!dgst.ok()) return dgst;");
-        }
-        emit("        bool entry_done = false;");
-        emit("        while (cursor < fields.size() && !entry_done) {");
-        emit("            const auto& f = fields[cursor];");
-        emit("            const auto tag = f.tag;");
-        emit("            if (tag == " + std::to_string(delim_tag) + "u) break;");
-        emit("            switch (tag) {");
-        for (std::size_t mi = 1; mi < gm.size(); ++mi) {
+        std::map<std::uint32_t, std::int16_t> g_tag_codes;
+        std::vector<std::uint16_t> req_indices;
+        std::array<std::uint64_t, 4> req_mask{{0ULL, 0ULL, 0ULL, 0ULL}};
+        bool has_high_req = false;
+
+        const std::string g_prefix = "cgrp_" + std::to_string(gi);
+        emit("inline constexpr std::array<::nimblefix::detail::CompiledMemberRule, " + std::to_string(gm.size()) + "> " + g_prefix + "_members{{");
+        for (std::size_t mi = 0; mi < gm.size(); ++mi) {
             const auto& m = gm[mi];
             const auto& mf = schema.fields_by_name.at(m.field_name);
-            const std::string seen_expr = (seen_words == 1) ? "seen" : ("seen[" + std::to_string(mi / 64) + "]");
-            const std::size_t bit = mi % 64;
-            emit("            case " + std::to_string(mf.number) + "u: {");
+            g_tag_codes[mf.number] = static_cast<std::int16_t>(mi);
+            if (m.required) {
+                req_indices.push_back(static_cast<std::uint16_t>(mi));
+                if (mi < 256U) req_mask[mi >> 6U] |= (std::uint64_t{1} << (mi & 63U));
+                else has_high_req = true;
+            }
+            const std::uint16_t next_exp = (mi + 1U < gm.size())
+                ? static_cast<std::uint16_t>(mi + 1U) : 0xFFFFu;
+            std::uint8_t flags = 0;
+            std::uint16_t ld_slot = 0;
+            if (m.kind == "field" && ld_info.contains(mf.number)) {
+                flags = ld_info[mf.number].first;
+                ld_slot = ld_info[mf.number].second;
+            }
             if (m.kind == "field") {
-                emit("                if (level != ::nimblefix::ValidationLevel::structure) {");
-                emit("                    if ((" + seen_expr + " & (std::uint64_t{1} << " + std::to_string(bit) + "u)) != 0) { if (entry_dup_err.ok()) entry_dup_err = {::nimblefix::ErrorCode::duplicate_field, " + std::to_string(mf.number) + ", f.offset}; }");
-                emit("                    else { " + seen_expr + " |= (std::uint64_t{1} << " + std::to_string(bit) + "u); if (entry_scalar_err.ok()) { if (const auto st = " + scalar_check_expr(mf) + "; !st.ok()) entry_scalar_err = st; } }");
-                if (ld_len_set.contains(mf.number)) emit("                    if (ld_len_" + std::to_string(mf.number) + " < 0) { ld_len_" + std::to_string(mf.number) + " = static_cast<int>(cursor); has_ld = true; }");
-                if (ld_data_set.contains(mf.number)) emit("                    if (ld_data_" + std::to_string(mf.number) + " < 0) { ld_data_" + std::to_string(mf.number) + " = static_cast<int>(cursor); has_ld = true; }");
-                emit("                }");
-                emit("                ++cursor;");
-                emit("                break;");
+                const auto [ck, aux] = classify_scalar(mf);
+                emit("    {" + std::to_string(mf.number) + "u, " + std::to_string(next_exp) + "u, " +
+                     std::to_string(aux) + "u, " + ck + ", " + std::to_string(flags) + "u, " +
+                     std::to_string(ld_slot) + "u},");
             } else {
                 const std::size_t ng = group_indexes.at(make_group_key(make_group_key, m));
-                emit("                if (level != ::nimblefix::ValidationLevel::structure) {");
-                emit("                    if ((" + seen_expr + " & (std::uint64_t{1} << " + std::to_string(bit) + "u)) != 0) { if (entry_dup_err.ok()) entry_dup_err = {::nimblefix::ErrorCode::duplicate_field, " + std::to_string(mf.number) + ", f.offset}; }");
-                emit("                    else { " + seen_expr + " |= (std::uint64_t{1} << " + std::to_string(bit) + "u); }");
-                emit("                }");
-                emit("                if (ancestors.count < ::nimblefix::detail::FastAncestorStack::max_depth) ancestors.predicates[ancestors.count++] = &group_contains_" + std::to_string(g_idx) + ";");
-                emit("                const auto gst = validate_group_" + std::to_string(ng) + "(fields, cursor, level, ancestors, entry_scalar_err, depth + 1);");
-                emit("                if (ancestors.count > 0) --ancestors.count;");
-                emit("                if (!gst.ok()) return gst;");
-                emit("                break;");
+                emit("    {" + std::to_string(mf.number) + "u, " + std::to_string(next_exp) + "u, " +
+                     std::to_string(ng) + "u, ::nimblefix::detail::CompiledCheckKind::group, 0u, 0u},");
             }
-            emit("            }");
         }
-        emit("            default:");
-        emit("                if (tag == 10u || ancestors.contains(tag)) { entry_done = true; break; }");
-        emit("                if (level == ::nimblefix::ValidationLevel::strict && entry_unknown_err.ok())");
-        emit("                    entry_unknown_err = {::nimblefix::ErrorCode::invalid_value, static_cast<int>(tag), f.offset};");
-        emit("                ++cursor;");
-        emit("                break;");
-        emit("            }");
-        emit("        }");
-        emit("        if (level != ::nimblefix::ValidationLevel::structure && first_content_err.ok()) {");
-        emit("            if (!entry_dup_err.ok()) first_content_err = entry_dup_err;");
-        emit("            else if (!entry_scalar_err.ok()) first_content_err = entry_scalar_err;");
+        emit("}};");
+
+        std::vector<std::pair<std::uint32_t, std::int16_t>> g_entries(g_tag_codes.begin(), g_tag_codes.end());
+        const std::string g_map_expr = emit_tag_map(g_prefix + "_map", g_entries, false, 256u);
+
+        std::string g_ld_expr = "{}";
         if (!ld_pairs.empty()) {
-            emit("            else if (has_ld) {");
-            for (const auto& [lt, dt] : ld_pairs) {
-                emit("                if (first_content_err.ok()) { if (const auto ldst = ::nimblefix::detail::check_len_data_pair(fields, " + std::to_string(lt) + "u, ld_len_" + std::to_string(lt) + ", ld_data_" + std::to_string(dt) + "); !ldst.ok()) first_content_err = ldst; }");
-            }
-            emit("            }");
+            emit("inline constexpr std::array<::nimblefix::LengthDataPair, " + std::to_string(ld_pairs.size()) + "> " + g_prefix + "_ld{{");
+            for (const auto& [lt, dt] : ld_pairs) emit("    {" + std::to_string(lt) + "u, " + std::to_string(dt) + "u},");
+            emit("}};");
+            g_ld_expr = "std::span<const ::nimblefix::LengthDataPair>{" + g_prefix + "_ld}";
         }
-        if (!req_by_word.empty()) {
-            emit("            if (first_content_err.ok()) {");
-            for (const auto& [w, bits] : req_by_word) {
-                std::uint64_t mask = 0;
-                for (const auto& [b, _rt] : bits) mask |= (std::uint64_t{1} << b);
-                const std::string seen_expr = (seen_words == 1) ? "seen" : ("seen[" + std::to_string(w) + "]");
-                emit("                if ((" + seen_expr + " & " + hex_u64(mask) + ") != " + hex_u64(mask) + ") {");
-                for (std::size_t k = 0; k < bits.size(); ++k) {
-                    const auto [b, rtag] = bits[k];
-                    const std::string prefix = (k == 0) ? "                    if (" : "                    else if (";
-                    emit(prefix + "(" + seen_expr + " & (std::uint64_t{1} << " + std::to_string(b) + "u)) == 0) first_content_err = {::nimblefix::ErrorCode::required_field_missing, " + std::to_string(rtag) + "};");
-                }
-                emit("                }");
-            }
-            emit("            }");
+        std::string g_req_expr = "{}";
+        if (!req_indices.empty()) {
+            emit("inline constexpr std::array<std::uint16_t, " + std::to_string(req_indices.size()) + "> " + g_prefix + "_req{{");
+            std::string line = "   ";
+            for (std::uint16_t ri : req_indices) line += " " + std::to_string(ri) + "u,";
+            emit(line);
+            emit("}};");
+            g_req_expr = "std::span<const std::uint16_t>{" + g_prefix + "_req}";
         }
-        emit("            if (first_content_err.ok() && !entry_unknown_err.ok()) first_content_err = entry_unknown_err;");
-        emit("        }");
-        emit("    }");
-        emit("    return ::nimblefix::Status::success();");
-        emit("}");
+        const std::size_t seen_words = std::max<std::size_t>(1U, (gm.size() + 63U) / 64U);
+        group_plan_exprs[gi] = "{" + std::to_string(count_tag) + "u, " + std::to_string(delim_tag) + "u, " +
+            std::to_string(seen_words) + "u, " + (has_high_req ? "true" : "false") + ", {{" +
+            hex_u64(req_mask[0]) + ", " + hex_u64(req_mask[1]) + ", " + hex_u64(req_mask[2]) + ", " + hex_u64(req_mask[3]) + "}}, "
+            "std::span<const ::nimblefix::detail::CompiledMemberRule>{" + g_prefix + "_members}, " +
+            g_map_expr + ", " + g_ld_expr + ", " + g_req_expr + "}";
     }
 
-    // Per-message single-pass validators
+    if (!group_keys.empty()) {
+        emit("inline constexpr std::array<::nimblefix::detail::CompiledGroupPlan, " + std::to_string(group_keys.size()) + "> compiled_groups{{");
+        for (const auto& expr : group_plan_exprs) emit("    " + expr + ",");
+        emit("}};");
+    }
+
+    std::string appl_ver_ck = "::nimblefix::detail::CompiledCheckKind::text";
+    std::uint16_t appl_ver_aux = 0;
+    if (appl_ver_field != nullptr) {
+        std::tie(appl_ver_ck, appl_ver_aux) = classify_scalar(*appl_ver_field);
+    }
+    {
+        std::string req_stags = "{{", req_sbits = "{{";
+        for (std::size_t i = 0; i < 12U; ++i) {
+            if (i != 0) { req_stags += ", "; req_sbits += ", "; }
+            req_stags += std::to_string(i < req_sess_list.size() ? req_sess_list[i].first : 0u) + "u";
+            req_sbits += std::to_string(i < req_sess_list.size() ? req_sess_list[i].second : 0u) + "u";
+        }
+        req_stags += "}}";
+        req_sbits += "}}";
+        emit("inline constexpr ::nimblefix::detail::CompiledSchemaPlan compiled_schema_plan{");
+        emit("    &schema_descriptor,");
+        emit(ascii_masks.empty() ? "    {}," : "    std::span<const ::nimblefix::detail::AsciiEnumMask>{compiled_ascii_masks},");
+        emit(custom_fn_fields.empty() ? "    {}," : "    std::span<const ::nimblefix::detail::CompiledCustomCheckFn>{compiled_custom_fns},");
+        emit(group_keys.empty() ? "    {}," : "    std::span<const ::nimblefix::detail::CompiledGroupPlan>{compiled_groups},");
+        emit((env_specs.empty() || !env_fits) ? "    {}," : "    std::span<const ::nimblefix::detail::CompiledEnvelopeMember>{compiled_env_members},");
+        emit("    " + hdr_map_expr + ",");
+        emit("    " + trl_map_expr + ",");
+        emit(env_ld_pairs.empty() ? "    {}," : "    std::span<const ::nimblefix::LengthDataPair>{compiled_env_ld_pairs},");
+        emit("    " + std::to_string(req_sess_mask) + "u, " + std::to_string(req_sess_list.size()) + "u, " +
+             (appl_ver_field != nullptr ? "true" : "false") + ", " + appl_ver_ck + ", " + std::to_string(appl_ver_aux) + "u,");
+        emit("    " + req_stags + ", " + req_sbits);
+        emit("};");
+    }
+
+    // Emit compiled message plans
     for (std::size_t msg_idx = 0; msg_idx < messages.size(); ++msg_idx) {
         if (!fast_msg_enabled[msg_idx]) continue;
         const MessageDef* msg = messages[msg_idx];
         const auto& mm = schema.expanded_messages.at(msg->name);
-        bool msg_has_groups = false;
-        std::set<std::uint32_t> msg_tags;
-        for (const auto& m : mm) {
-            if (m.kind == "group") msg_has_groups = true;
-            msg_tags.insert(schema.fields_by_name.at(m.field_name).number);
-        }
-        if (msg_has_groups) emit_tag_pred("msg_contains_" + std::to_string(msg_idx), msg_tags);
-
-        const std::size_t seen_words = std::max<std::size_t>(1, (mm.size() + 63) / 64);
         const auto ld_pairs = level_len_data_pairs(mm);
-        std::set<std::uint32_t> ld_len_set, ld_data_set;
-        for (const auto& [lt, dt] : ld_pairs) { ld_len_set.insert(lt); ld_data_set.insert(dt); }
-        std::map<std::size_t, std::vector<std::pair<std::size_t, std::uint32_t>>> req_by_word;
+        std::map<std::uint32_t, std::pair<std::uint8_t, std::uint16_t>> ld_info;
+        for (std::size_t p = 0; p < ld_pairs.size() && p < 32U; ++p) {
+            ld_info[ld_pairs[p].first] = {1u, static_cast<std::uint16_t>(p)};
+            ld_info[ld_pairs[p].second] = {2u, static_cast<std::uint16_t>(p)};
+        }
+
+        std::map<std::uint32_t, std::uint16_t> body_tag_to_mi;
+        std::set<std::uint32_t> msg_tags;
         for (std::size_t mi = 0; mi < mm.size(); ++mi) {
-            if (mm[mi].required) req_by_word[mi / 64].emplace_back(mi % 64, schema.fields_by_name.at(mm[mi].field_name).number);
-        }
-        std::vector<std::tuple<std::uint32_t, std::size_t, bool>> act_hdr_g, act_trl_g;
-        for (const auto& [t, gi, req] : header_groups) if (!msg_tags.contains(t) && !session_or_frame_tags().contains(t)) act_hdr_g.emplace_back(t, gi, req);
-        for (const auto& [t, gi, req] : trailer_groups) if (!msg_tags.contains(t) && !session_or_frame_tags().contains(t)) act_trl_g.emplace_back(t, gi, req);
-        const bool needs_ancestors = msg_has_groups || !act_hdr_g.empty() || !act_trl_g.empty();
-        const std::size_t env_total_bits = env_scalars.size() + act_hdr_g.size() + act_trl_g.size();
-        const std::size_t env_seen_words = env_total_bits == 0 ? 0 : (env_total_bits + 63) / 64;
-        std::map<std::size_t, std::vector<std::pair<std::size_t, std::uint32_t>>> env_req_by_word;
-        for (std::size_t ei = 0; ei < env_scalars.size(); ++ei) {
-            if (env_scalar_required[ei] && !msg_tags.contains(env_scalars[ei]->number)) {
-                env_req_by_word[ei / 64].emplace_back(ei % 64, env_scalars[ei]->number);
-            }
-        }
-        {
-            std::size_t gbit = env_scalars.size();
-            for (const auto& [ht, _gi, req] : act_hdr_g) {
-                if (req) env_req_by_word[gbit / 64].emplace_back(gbit % 64, ht);
-                ++gbit;
-            }
-            for (const auto& [tt, _gi, req] : act_trl_g) {
-                if (req) env_req_by_word[gbit / 64].emplace_back(gbit % 64, tt);
-                ++gbit;
+            const std::uint32_t t = schema.fields_by_name.at(mm[mi].field_name).number;
+            msg_tags.insert(t);
+            if (!session_or_frame_tags().contains(t)) {
+                body_tag_to_mi[t] = static_cast<std::uint16_t>(mi);
             }
         }
 
-        emit("[[gnu::noinline]] [[nodiscard]] inline ::nimblefix::Status validate_msg_" + std::to_string(msg_idx) + "(");
-        emit("    std::span<const ::nimblefix::FieldView> fields,");
-        emit("    ::nimblefix::ValidationLevel level,");
-        emit("    ::nimblefix::detail::ParsedFieldIndex* out_index) noexcept {");
-        emit("    (void)level;");
-        emit("    if (out_index != nullptr) {");
-        emit("        if (fields.size() < 0xFFFFu) out_index->begin(&schema_descriptor, " + std::to_string(msg_idx) + "u);");
-        emit("        else { out_index->invalidate(); out_index = nullptr; }");
-        emit("    }");
-        emit("    auto fail_ret = [&](::nimblefix::Status st) noexcept -> ::nimblefix::Status {");
-        emit("        if (out_index != nullptr) out_index->invalidate();");
-        emit("        return st;");
-        emit("    };");
-        if (seen_words == 1) emit("    std::uint64_t seen = 0; (void)seen;");
-        else emit("    std::uint64_t seen[" + std::to_string(seen_words) + "]{}; (void)seen;");
-        if (env_seen_words == 1) emit("    std::uint64_t env_seen = 0; (void)env_seen;");
-        else if (env_seen_words > 1) emit("    std::uint64_t env_seen[" + std::to_string(env_seen_words) + "]{}; (void)env_seen;");
-        if (!env_ld_pairs.empty()) emit("    bool has_env_ld = false;");
-        emit("    std::uint8_t section = 0;");
-        emit("    ::nimblefix::Status first_content_err{};");
-        emit("    ::nimblefix::Status first_order_err{};");
-        emit("    ::nimblefix::Status first_unknown_err{};");
-        if (needs_ancestors) {
-            emit("    ::nimblefix::detail::FastAncestorStack ancestors{};");
-            if (!trailer_all_tags.empty()) emit("    ancestors.trailer_pred = &is_trailer_tag;");
-        }
-        if (!ld_pairs.empty()) {
-            emit("    bool has_ld = false;");
-            for (const auto& [lt, dt] : ld_pairs) {
-                emit("    int ld_len_" + std::to_string(lt) + " = -1, ld_data_" + std::to_string(dt) + " = -1;");
-            }
-        }
-        emit("    for (std::size_t cursor = 0; cursor < fields.size();) {");
-        emit("        const auto& f = fields[cursor];");
-        emit("        const auto tag = f.tag;");
-        emit("        switch (tag) {");
-        emit("        case 8u: case 9u: case 34u: case 35u: case 43u:");
-        emit("        case 49u: case 52u: case 56u: case 122u: case 369u: case 1128u:");
-        emit("            if (section != 0u) [[unlikely]] {");
-        emit("                if (level == ::nimblefix::ValidationLevel::strict && first_order_err.ok())");
-        emit("                    first_order_err = {::nimblefix::ErrorCode::invalid_value, static_cast<int>(tag), f.offset};");
-        emit("            }");
-        emit("            ++cursor;");
-        emit("            break;");
-        emit("        case 10u:");
-        emit("            section = 2u;");
-        emit("            ++cursor;");
-        emit("            break;");
+        // Default expected order follows XML declaration order; --from-fix-log overrides with observed transitions.
+        std::uint16_t first_expected = 0xFFFFu;
         for (std::size_t mi = 0; mi < mm.size(); ++mi) {
-            const auto& m = mm[mi];
-            const auto& mf = schema.fields_by_name.at(m.field_name);
-            if (session_or_frame_tags().contains(mf.number)) continue;
-            const std::string seen_expr = (seen_words == 1) ? "seen" : ("seen[" + std::to_string(mi / 64) + "]");
-            const std::size_t bit = mi % 64;
-            emit("        case " + std::to_string(mf.number) + "u: {");
-            emit("            if (section == 2u) [[unlikely]] {");
-            emit("                if (level == ::nimblefix::ValidationLevel::strict && first_order_err.ok())");
-            emit("                    first_order_err = {::nimblefix::ErrorCode::invalid_value, " + std::to_string(mf.number) + ", f.offset};");
-            emit("            } else { section = 1u; }");
-            emit("            if ((" + seen_expr + " & (std::uint64_t{1} << " + std::to_string(bit) + "u)) != 0) return fail_ret({::nimblefix::ErrorCode::duplicate_field, " + std::to_string(mf.number) + ", f.offset});");
-            emit("            " + seen_expr + " |= (std::uint64_t{1} << " + std::to_string(bit) + "u);");
-            if (m.kind == "field") {
-                emit("            if (out_index != nullptr) out_index->record(" + std::to_string(mi) + "u, cursor);");
-                emit("            if (first_content_err.ok()) { if (const auto st = " + scalar_check_expr(mf) + "; !st.ok()) first_content_err = st; }");
-                if (ld_len_set.contains(mf.number)) emit("            ld_len_" + std::to_string(mf.number) + " = static_cast<int>(cursor); has_ld = true;");
-                if (ld_data_set.contains(mf.number)) emit("            ld_data_" + std::to_string(mf.number) + " = static_cast<int>(cursor); has_ld = true;");
-                emit("            ++cursor;");
-                emit("            break;");
-            } else {
-                const std::size_t g_idx = group_indexes.at(make_group_key(make_group_key, m));
-                emit("            const std::size_t g_start = cursor;");
-                emit("            ancestors.predicates[ancestors.count++] = &msg_contains_" + std::to_string(msg_idx) + ";");
-                emit("            const auto gst = validate_group_" + std::to_string(g_idx) + "(fields, cursor, level, ancestors, first_content_err, 1);");
-                emit("            --ancestors.count;");
-                emit("            if (!gst.ok()) return fail_ret(gst);");
-                emit("            if (out_index != nullptr) out_index->record(" + std::to_string(mi) + "u, g_start, cursor);");
-                emit("            break;");
+            const std::uint32_t t = schema.fields_by_name.at(mm[mi].field_name).number;
+            if (!session_or_frame_tags().contains(t)) {
+                first_expected = static_cast<std::uint16_t>(mi);
+                break;
             }
-            emit("        }");
         }
-        emit("        default:");
-        std::size_t env_group_bit_idx = env_scalars.size();
-        for (const auto& [ht, hgi, _req] : act_hdr_g) {
-            const std::string env_expr = (env_seen_words == 1) ? "env_seen" : ("env_seen[" + std::to_string(env_group_bit_idx / 64) + "]");
-            const std::size_t bit = env_group_bit_idx % 64;
-            ++env_group_bit_idx;
-            emit("            if (tag == " + std::to_string(ht) + "u) {");
-            emit("                if (section != 0u) [[unlikely]] {");
-            emit("                    if (level == ::nimblefix::ValidationLevel::strict && first_order_err.ok())");
-            emit("                        first_order_err = {::nimblefix::ErrorCode::invalid_value, " + std::to_string(ht) + ", f.offset};");
-            emit("                }");
-            emit("                if ((" + env_expr + " & (std::uint64_t{1} << " + std::to_string(bit) + "u)) != 0) return fail_ret({::nimblefix::ErrorCode::duplicate_field, " + std::to_string(ht) + ", f.offset});");
-            emit("                " + env_expr + " |= (std::uint64_t{1} << " + std::to_string(bit) + "u);");
-            emit("                ancestors.predicates[ancestors.count++] = &is_header_tag;");
-            emit("                const auto hst = validate_group_" + std::to_string(hgi) + "(fields, cursor, level, ancestors, first_content_err, 1);");
-            emit("                --ancestors.count;");
-            emit("                if (!hst.ok()) return fail_ret(hst);");
-            emit("                break;");
-            emit("            }");
-        }
-        for (const auto& [tt, tgi, _req] : act_trl_g) {
-            const std::string env_expr = (env_seen_words == 1) ? "env_seen" : ("env_seen[" + std::to_string(env_group_bit_idx / 64) + "]");
-            const std::size_t bit = env_group_bit_idx % 64;
-            ++env_group_bit_idx;
-            emit("            if (tag == " + std::to_string(tt) + "u) {");
-            emit("                section = 2u;");
-            emit("                if ((" + env_expr + " & (std::uint64_t{1} << " + std::to_string(bit) + "u)) != 0) return fail_ret({::nimblefix::ErrorCode::duplicate_field, " + std::to_string(tt) + ", f.offset});");
-            emit("                " + env_expr + " |= (std::uint64_t{1} << " + std::to_string(bit) + "u);");
-            emit("                ancestors.predicates[ancestors.count++] = &is_trailer_tag;");
-            emit("                const auto tst = validate_group_" + std::to_string(tgi) + "(fields, cursor, level, ancestors, first_content_err, 1);");
-            emit("                --ancestors.count;");
-            emit("                if (!tst.ok()) return fail_ret(tst);");
-            emit("                break;");
-            emit("            }");
-        }
-        if (!env_scalars.empty()) {
-            emit("            if (const int env_idx = envelope_scalar_index(tag); env_idx >= 0) {");
-            if (trailer_scalar_tags.empty()) {
-                emit("                if (section != 0u) [[unlikely]] {");
-                emit("                    if (level == ::nimblefix::ValidationLevel::strict && first_order_err.ok())");
-                emit("                        first_order_err = {::nimblefix::ErrorCode::invalid_value, static_cast<int>(tag), f.offset};");
-                emit("                }");
-            } else {
-                emit("                if (is_trailer_scalar_tag(tag)) { section = 2u; }");
-                emit("                else if (section != 0u) [[unlikely]] {");
-                emit("                    if (level == ::nimblefix::ValidationLevel::strict && first_order_err.ok())");
-                emit("                        first_order_err = {::nimblefix::ErrorCode::invalid_value, static_cast<int>(tag), f.offset};");
-                emit("                }");
-            }
-            if (env_seen_words == 1) {
-                emit("                const auto env_mask = std::uint64_t{1} << static_cast<unsigned>(env_idx);");
-                emit("                if ((env_seen & env_mask) != 0) return fail_ret({::nimblefix::ErrorCode::duplicate_field, static_cast<int>(tag), f.offset});");
-                emit("                env_seen |= env_mask;");
-            } else {
-                emit("                const auto env_mask = std::uint64_t{1} << (static_cast<unsigned>(env_idx) & 63u);");
-                emit("                auto& env_word = env_seen[static_cast<std::size_t>(env_idx) >> 6u];");
-                emit("                if ((env_word & env_mask) != 0) return fail_ret({::nimblefix::ErrorCode::duplicate_field, static_cast<int>(tag), f.offset});");
-                emit("                env_word |= env_mask;");
-            }
-            emit("                if (first_content_err.ok()) { if (const auto st = check_envelope_scalar(f, level); !st.ok()) first_content_err = st; }");
-            if (!env_ld_pairs.empty()) {
-                std::string cond;
-                for (std::uint32_t t : env_ld_tags) {
-                    if (!cond.empty()) cond += " || ";
-                    cond += "tag == " + std::to_string(t) + "u";
+        std::vector<std::uint16_t> next_expected(mm.size(), 0xFFFFu);
+        for (std::size_t mi = 0; mi < mm.size(); ++mi) {
+            for (std::size_t mj = mi + 1U; mj < mm.size(); ++mj) {
+                const std::uint32_t tj = schema.fields_by_name.at(mm[mj].field_name).number;
+                if (!session_or_frame_tags().contains(tj)) {
+                    next_expected[mi] = static_cast<std::uint16_t>(mj);
+                    break;
                 }
-                emit("                if (" + cond + ") has_env_ld = true;");
             }
-            emit("                ++cursor;");
-            emit("                break;");
-            emit("            }");
         }
-        emit("            if (level == ::nimblefix::ValidationLevel::strict && first_unknown_err.ok())");
-        emit("                first_unknown_err = {::nimblefix::ErrorCode::invalid_value, static_cast<int>(tag), f.offset};");
-        emit("            ++cursor;");
-        emit("            break;");
-        emit("        }");
-        emit("    }");
-        emit("    if (!first_content_err.ok()) return fail_ret(first_content_err);");
+        if (log_obs != nullptr) {
+            if (const auto mit = log_obs->transitions.find(msg->msg_type); mit != log_obs->transitions.end()) {
+                const auto& tr = mit->second;
+                if (const auto fit = tr.find(0u); fit != tr.end()) {
+                    std::size_t best_cnt = 0;
+                    for (const auto& [cand_t, cnt] : fit->second) {
+                        if (cnt > best_cnt && body_tag_to_mi.contains(cand_t)) {
+                            best_cnt = cnt;
+                            first_expected = body_tag_to_mi.at(cand_t);
+                        }
+                    }
+                }
+                for (std::size_t mi = 0; mi < mm.size(); ++mi) {
+                    const std::uint32_t ti = schema.fields_by_name.at(mm[mi].field_name).number;
+                    if (session_or_frame_tags().contains(ti)) continue;
+                    std::size_t best_cnt = 0;
+                    auto consider_from = [&](std::uint32_t src_tag) {
+                        if (const auto sit = tr.find(src_tag); sit != tr.end()) {
+                            for (const auto& [dst_t, cnt] : sit->second) {
+                                if (const auto bit = body_tag_to_mi.find(dst_t);
+                                    bit != body_tag_to_mi.end() && bit->second != mi && cnt > best_cnt) {
+                                    best_cnt = cnt;
+                                    next_expected[mi] = bit->second;
+                                }
+                            }
+                        }
+                    };
+                    if (mm[mi].kind == "field") {
+                        consider_from(ti);
+                    } else {
+                        const std::size_t gi = group_indexes.at(make_group_key(make_group_key, mm[mi]));
+                        for (std::uint32_t gt : group_all_tags[gi]) consider_from(gt);
+                    }
+                }
+            }
+        }
+
+        std::map<std::uint32_t, std::int16_t> m_tag_codes;
+        // 1. Non-session envelope tags (unless overridden by body mm)
+        for (std::size_t ei = 0; ei < env_specs.size(); ++ei) {
+            if (!msg_tags.contains(env_specs[ei].tag)) {
+                m_tag_codes[env_specs[ei].tag] = static_cast<std::int16_t>(-100 - static_cast<int>(ei));
+            }
+        }
+        // 2. Body non-session tags
+        for (const auto& [bt, mi] : body_tag_to_mi) {
+            m_tag_codes[bt] = static_cast<std::int16_t>(mi);
+        }
+        // 3. Session/framing tags (-2 .. -13)
+        constexpr std::array<std::uint32_t, 12> kSessTags{{8u, 9u, 35u, 49u, 56u, 34u, 52u, 43u, 122u, 369u, 1128u, 10u}};
+        for (std::size_t si = 0; si < kSessTags.size(); ++si) {
+            m_tag_codes[kSessTags[si]] = static_cast<std::int16_t>(-2 - static_cast<int>(si));
+        }
+
+        const std::string m_prefix = "cmsg_" + std::to_string(msg_idx);
+        std::vector<std::uint16_t> req_indices;
+        std::array<std::uint64_t, 4> req_mask{{0ULL, 0ULL, 0ULL, 0ULL}};
+        bool has_high_req = false;
+
+        std::string members_span_expr = "{}";
+        if (!mm.empty()) {
+            emit("inline constexpr std::array<::nimblefix::detail::CompiledMemberRule, " + std::to_string(mm.size()) + "> " + m_prefix + "_members{{");
+            for (std::size_t mi = 0; mi < mm.size(); ++mi) {
+                const auto& m = mm[mi];
+                const auto& mf = schema.fields_by_name.at(m.field_name);
+                const bool is_sess = session_or_frame_tags().contains(mf.number);
+                if (m.required && !is_sess) {
+                    req_indices.push_back(static_cast<std::uint16_t>(mi));
+                    if (mi < 256U) req_mask[mi >> 6U] |= (std::uint64_t{1} << (mi & 63U));
+                    else has_high_req = true;
+                }
+                std::uint8_t flags = 0;
+                std::uint16_t ld_slot = 0;
+                if (m.kind == "field" && ld_info.contains(mf.number)) {
+                    flags = ld_info[mf.number].first;
+                    ld_slot = ld_info[mf.number].second;
+                }
+                if (m.kind == "field") {
+                    const auto [ck, aux] = is_sess
+                        ? std::pair<std::string, std::uint16_t>{"::nimblefix::detail::CompiledCheckKind::text", 0}
+                        : classify_scalar(mf);
+                    emit("    {" + std::to_string(mf.number) + "u, " + std::to_string(next_expected[mi]) + "u, " +
+                         std::to_string(aux) + "u, " + ck + ", " + std::to_string(flags) + "u, " +
+                         std::to_string(ld_slot) + "u},");
+                } else {
+                    const std::size_t ng = group_indexes.at(make_group_key(make_group_key, m));
+                    emit("    {" + std::to_string(mf.number) + "u, " + std::to_string(next_expected[mi]) + "u, " +
+                         std::to_string(ng) + "u, ::nimblefix::detail::CompiledCheckKind::group, 0u, 0u},");
+                }
+            }
+            emit("}};");
+            members_span_expr = "std::span<const ::nimblefix::detail::CompiledMemberRule>{" + m_prefix + "_members}";
+        }
+
+        std::vector<std::uint16_t> req_env_indices;
+        std::array<std::uint64_t, 2> env_req_mask{{0ULL, 0ULL}};
+        for (std::size_t ei = 0; ei < env_specs.size(); ++ei) {
+            if (env_specs[ei].required && !msg_tags.contains(env_specs[ei].tag)) {
+                req_env_indices.push_back(static_cast<std::uint16_t>(ei));
+                env_req_mask[ei >> 6U] |= (std::uint64_t{1} << (ei & 63U));
+            }
+        }
+
+        std::vector<std::pair<std::uint32_t, std::int16_t>> m_entries(m_tag_codes.begin(), m_tag_codes.end());
+        const std::string m_map_expr = emit_tag_map(m_prefix + "_map", m_entries, true, 2048u);
+
+        std::string m_ld_expr = "{}";
         if (!ld_pairs.empty()) {
-            emit("    if (has_ld) {");
-            for (const auto& [lt, dt] : ld_pairs) {
-                emit("        if (const auto ldst = ::nimblefix::detail::check_len_data_pair(fields, " + std::to_string(lt) + "u, ld_len_" + std::to_string(lt) + ", ld_data_" + std::to_string(dt) + "); !ldst.ok()) return fail_ret(ldst);");
-            }
-            emit("    }");
+            emit("inline constexpr std::array<::nimblefix::LengthDataPair, " + std::to_string(ld_pairs.size()) + "> " + m_prefix + "_ld{{");
+            for (const auto& [lt, dt] : ld_pairs) emit("    {" + std::to_string(lt) + "u, " + std::to_string(dt) + "u},");
+            emit("}};");
+            m_ld_expr = "std::span<const ::nimblefix::LengthDataPair>{" + m_prefix + "_ld}";
         }
-        if (!env_ld_pairs.empty()) {
-            emit("    if (has_env_ld) {");
-            emit("        if (const auto eldst = check_envelope_len_data(fields); !eldst.ok()) return fail_ret(eldst);");
-            emit("    }");
+        std::string m_req_expr = "{}";
+        if (!req_indices.empty()) {
+            emit("inline constexpr std::array<std::uint16_t, " + std::to_string(req_indices.size()) + "> " + m_prefix + "_req{{");
+            std::string line = "   ";
+            for (std::uint16_t ri : req_indices) line += " " + std::to_string(ri) + "u,";
+            emit(line);
+            emit("}};");
+            m_req_expr = "std::span<const std::uint16_t>{" + m_prefix + "_req}";
         }
-        emit("    if (!first_order_err.ok()) return fail_ret(first_order_err);");
-        if (!req_by_word.empty() || !env_req_by_word.empty()) {
-            emit("    if (level != ::nimblefix::ValidationLevel::structure) {");
-            for (const auto& [w, bits] : req_by_word) {
-                std::uint64_t mask = 0;
-                for (const auto& [b, _rt] : bits) mask |= (std::uint64_t{1} << b);
-                const std::string seen_expr = (seen_words == 1) ? "seen" : ("seen[" + std::to_string(w) + "]");
-                emit("        if ((" + seen_expr + " & " + hex_u64(mask) + ") != " + hex_u64(mask) + ") {");
-                for (const auto& [b, rtag] : bits) {
-                    emit("            if ((" + seen_expr + " & (std::uint64_t{1} << " + std::to_string(b) + "u)) == 0) return fail_ret({::nimblefix::ErrorCode::required_field_missing, " + std::to_string(rtag) + "});");
-                }
-                emit("        }");
-            }
-            for (const auto& [w, bits] : env_req_by_word) {
-                std::uint64_t mask = 0;
-                for (const auto& [b, _rt] : bits) mask |= (std::uint64_t{1} << b);
-                const std::string env_expr = (env_seen_words == 1) ? "env_seen" : ("env_seen[" + std::to_string(w) + "]");
-                emit("        if ((" + env_expr + " & " + hex_u64(mask) + ") != " + hex_u64(mask) + ") {");
-                for (const auto& [b, rtag] : bits) {
-                    emit("            if ((" + env_expr + " & (std::uint64_t{1} << " + std::to_string(b) + "u)) == 0) return fail_ret({::nimblefix::ErrorCode::required_field_missing, " + std::to_string(rtag) + "});");
-                }
-                emit("        }");
-            }
-            emit("    }");
+        std::string m_ereq_expr = "{}";
+        if (!req_env_indices.empty()) {
+            emit("inline constexpr std::array<std::uint16_t, " + std::to_string(req_env_indices.size()) + "> " + m_prefix + "_ereq{{");
+            std::string line = "   ";
+            for (std::uint16_t eri : req_env_indices) line += " " + std::to_string(eri) + "u,";
+            emit(line);
+            emit("}};");
+            m_ereq_expr = "std::span<const std::uint16_t>{" + m_prefix + "_ereq}";
         }
-        emit("    if (!first_unknown_err.ok()) return fail_ret(first_unknown_err);");
-        emit("    return ::nimblefix::Status::success();");
-        emit("}");
+        const std::size_t seen_words = std::max<std::size_t>(1U, (mm.size() + 63U) / 64U);
+        emit("inline constexpr ::nimblefix::detail::CompiledMessagePlan " + m_prefix + "_plan{");
+        emit("    " + std::to_string(msg_idx) + "u, " + std::to_string(first_expected) + "u, " +
+             std::to_string(seen_words) + "u, " + (has_high_req ? "true" : "false") + ",");
+        emit("    {{" + hex_u64(req_mask[0]) + ", " + hex_u64(req_mask[1]) + ", " + hex_u64(req_mask[2]) + ", " + hex_u64(req_mask[3]) + "}},");
+        emit("    {{" + hex_u64(env_req_mask[0]) + ", " + hex_u64(env_req_mask[1]) + "}},");
+        emit("    " + members_span_expr + ", " + m_map_expr + ", " + m_ld_expr + ", " + m_req_expr + ", " + m_ereq_expr);
+        emit("};");
     }
 
     // Top-level O(1) MsgType switch dispatcher
@@ -1454,11 +1521,16 @@ std::string render_header(const Schema& schema, std::string_view ns_arg) {
     emit("    std::string_view msg_type, std::size_t msg_type_offset,");
     emit("    std::span<const ::nimblefix::FieldView> fields,");
     emit("    ::nimblefix::ValidationLevel level,");
-    emit("    ::nimblefix::detail::ParsedFieldIndex* out_index) noexcept {");
+    emit("    ::nimblefix::detail::ParsedFieldIndex* out_index,");
+    emit("    bool check_session_tags,");
+    emit("    bool ascii_verified) noexcept {");
     if (!m1.empty()) {
-        emit("    if (msg_type.size() == 1) {");
+        emit("    if (msg_type.size() == 1) [[likely]] {");
         emit("        switch (msg_type[0]) {");
-        for (const auto& [b, idx] : m1) emit("        " + byte_case(b) + " return validate_msg_" + std::to_string(idx) + "(fields, level, out_index);");
+        for (const auto& [b, idx] : m1) {
+            emit("        " + byte_case(b) + " return ::nimblefix::detail::validate_compiled_message(compiled_schema_plan, cmsg_" +
+                 std::to_string(idx) + "_plan, fields, level, out_index, check_session_tags, ascii_verified);");
+        }
         emit("        default: break;");
         emit("        }");
         emit("    }");
@@ -1466,19 +1538,25 @@ std::string render_header(const Schema& schema, std::string_view ns_arg) {
     if (!m2.empty()) {
         emit(std::string{"    "} + (m1.empty() ? "if" : "else if") + " (msg_type.size() == 2) {");
         emit("        switch ((static_cast<unsigned>(static_cast<unsigned char>(msg_type[0])) << 8U) | static_cast<unsigned char>(msg_type[1])) {");
-        for (const auto& [code, idx] : m2) emit("        case " + hex_u16(code) + ": return validate_msg_" + std::to_string(idx) + "(fields, level, out_index);");
+        for (const auto& [code, idx] : m2) {
+            emit("        case " + hex_u16(code) + ": return ::nimblefix::detail::validate_compiled_message(compiled_schema_plan, cmsg_" +
+                 std::to_string(idx) + "_plan, fields, level, out_index, check_session_tags, ascii_verified);");
+        }
         emit("        default: break;");
         emit("        }");
         emit("    }");
     }
     for (const auto& [mt, idx] : m_other) {
-        emit("    if (msg_type == " + cpp_string(mt) + ") return validate_msg_" + std::to_string(idx) + "(fields, level, out_index);");
+        emit("    if (msg_type == " + cpp_string(mt) + ") return ::nimblefix::detail::validate_compiled_message(compiled_schema_plan, cmsg_" +
+             std::to_string(idx) + "_plan, fields, level, out_index, check_session_tags, ascii_verified);");
     }
     if (has_slow_messages) {
+        emit("    (void)check_session_tags; (void)ascii_verified;");
         emit("    return ::nimblefix::detail::validate_schema_message_for_type_slow(");
         emit("        schema_descriptor, msg_type, msg_type_offset, fields, level, out_index,");
         emit("        ::nimblefix::UnexpectedFieldPolicy::reject, nullptr);");
     } else {
+        emit("    (void)check_session_tags; (void)ascii_verified;");
         emit("    if (out_index != nullptr) out_index->invalidate();");
         emit("    return {::nimblefix::ErrorCode::unsupported, ::nimblefix::tag::msg_type, msg_type_offset};");
     }
@@ -2059,9 +2137,10 @@ int main(int argc, char** argv) {
 
     try {
         Schema schema = load_schema(xml_files);
+        std::optional<LogObservations> log_obs;
         if (!fix_logs.empty()) {
-            const auto observed = scan_fix_logs(fix_logs);
-            auto [pruned, stats] = prune_schema_from_observations(schema, observed, keep_all_fields);
+            log_obs = scan_fix_logs_detailed(fix_logs);
+            auto [pruned, stats] = prune_schema_from_observations(schema, log_obs->tags_by_msg_type, keep_all_fields);
             schema = std::move(pruned);
             std::cerr << "schema codegen: pruned from FIX log: "
                       << stats.messages_before << "->" << stats.messages_after << " messages, "
@@ -2080,7 +2159,7 @@ int main(int argc, char** argv) {
             }
             schema = filter_schema_messages(schema, req);
         }
-        const std::string header = render_header(schema, ns);
+        const std::string header = render_header(schema, ns, log_obs ? &*log_obs : nullptr);
         (void)write_if_changed(output, header);
     } catch (const SchemaError& exc) {
         std::cerr << "schema codegen: " << exc.what() << '\n';

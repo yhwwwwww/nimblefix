@@ -1,7 +1,7 @@
 include_guard(GLOBAL)
 
 function(nimblefix_generate_schema)
-    cmake_parse_arguments(NF "" "TARGET;NAMESPACE;HEADER" "XML_FILES;MESSAGES" ${ARGN})
+    cmake_parse_arguments(NF "KEEP_ALL_FIELDS" "TARGET;NAMESPACE;HEADER" "XML_FILES;MESSAGES;FIX_LOGS" ${ARGN})
     if(NF_UNPARSED_ARGUMENTS OR NOT NF_TARGET OR NOT NF_NAMESPACE OR NOT NF_HEADER OR NOT NF_XML_FILES)
         message(FATAL_ERROR "nimblefix_generate_schema needs TARGET, NAMESPACE, HEADER, XML_FILES")
     endif()
@@ -22,15 +22,24 @@ function(nimblefix_generate_schema)
         get_filename_component(input "${input}" ABSOLUTE BASE_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
         list(APPEND xml_files "${input}")
     endforeach()
-    set(message_args)
+    set(extra_args)
+    set(log_deps)
     if(NF_MESSAGES)
         string(JOIN "," messages_csv ${NF_MESSAGES})
-        list(APPEND message_args --messages "${messages_csv}")
+        list(APPEND extra_args --messages "${messages_csv}")
+    endif()
+    foreach(log_file IN LISTS NF_FIX_LOGS)
+        get_filename_component(log_file "${log_file}" ABSOLUTE BASE_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
+        list(APPEND extra_args --from-fix-log "${log_file}")
+        list(APPEND log_deps "${log_file}")
+    endforeach()
+    if(NF_KEEP_ALL_FIELDS)
+        list(APPEND extra_args --keep-all-fields)
     endif()
     add_custom_command(OUTPUT "${output}"
         COMMAND "${NIMBLEFIX_SCHEMA_GENERATOR}"
-            --namespace "${NF_NAMESPACE}" --output "${output}" ${message_args} ${xml_files}
-        DEPENDS ${xml_files} "${NIMBLEFIX_SCHEMA_GENERATOR}"
+            --namespace "${NF_NAMESPACE}" --output "${output}" ${extra_args} ${xml_files}
+        DEPENDS ${xml_files} ${log_deps} "${NIMBLEFIX_SCHEMA_GENERATOR}"
         COMMENT "Generating ${NF_HEADER} from XML" VERBATIM)
     add_custom_target(${NF_TARGET}_generate ALL DEPENDS "${output}")
     add_library(${NF_TARGET} INTERFACE)

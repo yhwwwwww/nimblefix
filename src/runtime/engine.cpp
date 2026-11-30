@@ -1695,9 +1695,18 @@ struct EngineRuntime::Impl {
         const auto custom_hints = config.wire_hints.length_data_pairs;
         wire_hint_pairs.reserve(custom_hints.size() + schema_hints.length_data_pairs.size());
         wire_hint_pairs.insert(wire_hint_pairs.end(), custom_hints.begin(), custom_hints.end());
-        wire_hint_pairs.insert(wire_hint_pairs.end(), schema_hints.length_data_pairs.begin(),
-            schema_hints.length_data_pairs.end());
-        wire_hints = WireHints{wire_hint_pairs};
+        for (const auto& pair : schema_hints.length_data_pairs) {
+            const bool exists = std::any_of(wire_hint_pairs.begin(), wire_hint_pairs.end(),
+                [&pair](const LengthDataPair& item) {
+                    return item.length_tag == pair.length_tag && item.data_tag == pair.data_tag;
+                });
+            if (!exists) wire_hint_pairs.push_back(pair);
+        }
+        if (const auto pv = prevalidate_wire_hints(wire_hint_pairs); pv.ok()) {
+            wire_hints = pv.value();
+        } else {
+            wire_hints = WireHints{wire_hint_pairs};
+        }
         wake_fd = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
         auto created_backend = create_io_backend(config.io_backend);
         if (!created_backend.ok()) {
@@ -1766,7 +1775,7 @@ struct EngineRuntime::Impl {
     void cancel_peer_proactor(Peer& peer) noexcept {
         if (io_backend && io_backend->supports_proactor() &&
             (peer.uring_rx_in_flight || peer.uring_tx_in_flight) && peer.stream.valid()) {
-            io_backend->cancel_fd(peer.stream.native_handle());
+            io_backend->cancel_tag(peer.io_tag, peer.stream.native_handle());
             io_backend->flush_submissions();
         }
         if (peer.driver) peer.driver->abort_staged_tx();
@@ -1798,8 +1807,8 @@ struct EngineRuntime::Impl {
                     for (const auto& lane : peer->session->sender->producer_lanes)
                         if (lane) lane->sync_receipts(*peer->driver);
             }
-            io_remove(peer->io_tag);
             cancel_peer_proactor(*peer);
+            io_remove(peer->io_tag);
             if (peer->tls) {
                 peer->tls->close();
                 peer->tls.reset();
@@ -2782,6 +2791,7 @@ struct EngineRuntime::Impl {
         session.journal_segment_bytes = config.storage.segment_bytes;
         session.journal_max_segments = config.storage.max_segments;
         session.retain_outbound_messages = config.storage.retain_outbound_messages;
+        session.journal_async_maintenance = config.storage.async_maintenance;
         session.settings = peer.settings;
         session.tls_verified = peer.tls && peer.tls->handshake_complete();
         session.logon_preauthenticated = role == SessionRole::acceptor;
@@ -2812,9 +2822,13 @@ struct EngineRuntime::Impl {
                         });
                     if (!exists) peer.wire_hint_pairs.push_back(pair);
                 }
-                peer.wire_hints = WireHints{peer.wire_hint_pairs};
+                if (const auto pv = prevalidate_wire_hints(peer.wire_hint_pairs); pv.ok()) {
+                    peer.wire_hints = pv.value();
+                } else {
+                    peer.wire_hints = WireHints{peer.wire_hint_pairs};
+                }
             } else {
-                peer.wire_hints = WireHints{};
+                peer.wire_hints = WireHints{{}, true, true};
             }
             const SchemaDescriptor* effective_schema =
                 peer.settings.schema != nullptr ? peer.settings.schema : schema;
@@ -2850,7 +2864,8 @@ struct EngineRuntime::Impl {
                         const auto schema_status = validate_schema_message_for_type(
                             *effective_schema, msg_type, msg_type_offset, fields, ValidationLevel::strict,
                             message.parsed_index(), policy,
-                            policy == UnexpectedFieldPolicy::ignore_with_metric ? &unexpected_count : nullptr);
+                            policy == UnexpectedFieldPolicy::ignore_with_metric ? &unexpected_count : nullptr,
+                            message.ascii_verified());
                         if (!schema_status.ok()) return finish(schema_status);
                         if (unexpected_count != 0 && peer_ptr->session) {
                             peer_ptr->session->unexpected_fields.fetch_add(
@@ -3195,8 +3210,8 @@ struct EngineRuntime::Impl {
     }
 
     void detach_closed_transport(Peer& peer) noexcept {
-        io_remove(peer.io_tag);
         cancel_peer_proactor(peer);
+        io_remove(peer.io_tag);
         if (peer.tls) {
             peer.tls->close();
             peer.tls.reset();
@@ -3218,8 +3233,8 @@ struct EngineRuntime::Impl {
             if (reason.code == ErrorCode::connection_closed && peer.driver &&
                 peer.driver->status().ok()) report = true;
         }
-        io_remove(peer.io_tag);
         cancel_peer_proactor(peer);
+        io_remove(peer.io_tag);
         if (peer.tls) {
             if (graceful_eof || shutdown_started ||
                 (peer.driver && peer.driver->state() == SessionState::closed)) {

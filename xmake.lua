@@ -571,6 +571,34 @@ if has_config("benchmarks") then
                 add_ldflags("-Wl,--wrap=" .. symbol, {force = true})
             end
         target_end()
+        local pruned_header = path.join(generated_dir, "nimblefix", "fix44_pruned.hpp")
+        target("fix44-pruned-schema")
+            set_kind("phony")
+            set_policy("build.fence", true)
+            set_default(false)
+            add_deps("nimblefix-schema-gen")
+            on_build(function ()
+                import("core.project.depend")
+                import("core.project.project")
+                local gen = project.target("nimblefix-schema-gen"):targetfile()
+                depend.on_changed(function ()
+                    os.vrunv(gen, {"--output", pruned_header,
+                        "--namespace", "nimblefix::fix44_pruned",
+                        "--from-fix-log", "schemas/venue_order_flow.fixlog",
+                        "schemas/standard/FIX44.xml"})
+                end, {files = {"schemas/standard/FIX44.xml", "schemas/venue_order_flow.fixlog", gen},
+                      values = {pruned_header}, changed = not os.isfile(pruned_header)})
+            end)
+        target_end()
+        target("chronicle-bench")
+            set_kind("binary")
+            add_files("bench/chronicle_bench.cpp")
+            add_deps("nimblefix", "fix44-schema", "fix44-pruned-schema")
+            add_includedirs(generated_dir)
+            for _, symbol in ipairs({"malloc", "calloc", "realloc", "aligned_alloc", "posix_memalign"}) do
+                add_ldflags("-Wl,--wrap=" .. symbol, {force = true})
+            end
+        target_end()
     end
     if has_config("tests") then
         target("bench-smoke-test")

@@ -18,7 +18,7 @@ All measurements below were collected on the same machine in Release mode with r
 | Clock | `CLOCK_MONOTONIC` (`clock_gettime`) in user space |
 | Allocation Audit | Shared `bench/alloc_audit.hpp`: atomic counters wrapping `malloc`, `calloc`, `realloc`, `aligned_alloc`, `posix_memalign`, and global `operator new/delete` (covers executable and all statically linked libraries, including NimbleFIX and bundled QuickFIX; internal allocations inside dynamically linked system libraries that bypass global `operator new` are outside `--wrap` scope) |
 
-> **Boundary Note**: Loopback TCP measurements include full Linux kernel TCP/IP stack traversal (`send`/`sendmsg` + `recv`). Pre-TCP measurements isolate pure NimbleFIX codec, schema validation, session state machine, and mmap journal cost. In long multi-segment Acceptor runs (≥20,000 orders), crossing each 4 MiB journal segment boundary triggers an off-order atomic `.ckp` checkpoint file write (~4 small allocations per 4 MiB segment, or `0.0004 alloc/order`); the steady-state per-message path performs **0** heap allocations.
+> **Boundary Note**: Loopback TCP measurements include full Linux kernel TCP/IP stack traversal (`send`/`sendmsg` + `recv`). Pre-TCP measurements isolate pure NimbleFIX codec, schema validation, session state machine, and mmap journal cost, and Raw Non-Blocking TCP Echo baselines isolate kernel loopback cost. Both the steady-state per-message hot path and multi-segment `.ckp` checkpoint / segment-rotation maintenance perform **0** heap allocations (`0.0000 alloc/order`).
 
 ---
 
@@ -96,12 +96,13 @@ Workload: Full 912-field FIX 4.4 `NewOrderSingle` (7 scalars including `Price` +
 
 | Boundary | p50 | p95 | p99 | Throughput | Heap Allocs |
 | :--- | ---: | ---: | ---: | ---: | :---: |
-| **User Encode (`StreamWriter`)** (`encode_fix44_stream`, no session/journal) | **110.0 ns** | 111.0 ns | **120.0 ns** | **9,066,848 msgs/s** | **0** |
-| **User Encode (`Fixed`)** (in-loop fill + `encode_fix44`, no session/journal) | 300.0 ns | 431.0 ns | 481.0 ns | 3,217,353 msgs/s | **0** |
-| **Pre-TCP Outbound** (`DirectInitiator::send_stream` + mmap journal) | **220.0 ns** | 241.0 ns | **341.0 ns** | **4,432,308 msgs/s** | **0** |
-| **Pre-TCP Inbound** (frame + parse + 912-field Schema + dual journal records + callback) | **662.0 ns** | 701.0 ns | **941.0 ns** | **1,466,009 msgs/s** | **0** |
-| **Pre-TCP Combined** (total pure FIX engine round-trip budget) | **881.0 ns** | 941.0 ns | **1,252.0 ns** | **1,101,637 rt/s** | **0** |
-| **Real TCP Loopback RTT** (kernel TCP + full FIX 4.4 + mmap journal) | **8.63 µs** | 10.57 µs | **12.20 µs** | **111,166 rt/s** | **0** |
+| **User Encode (`StreamWriter`)** (`encode_fix44_stream`, no session/journal) | **120.0 ns** | 130.0 ns | **150.0 ns** | **8,384,696 msgs/s** | **0** |
+| **User Encode (`Fixed`)** (in-loop fill + `encode_fix44`, no session/journal) | 280.0 ns | 310.0 ns | 321.0 ns | 3,528,826 msgs/s | **0** |
+| **Pre-TCP Outbound** (`DirectInitiator::send_stream` + mmap journal) | **220.0 ns** | 301.0 ns | **441.0 ns** | **4,261,906 msgs/s** | **0** |
+| **Pre-TCP Inbound** (frame + parse + 912-field Schema + dual journal records + callback) | **531.0 ns** | 631.0 ns | **851.0 ns** | **1,813,728 msgs/s** | **0** |
+| **Pre-TCP Combined** (total pure FIX engine round-trip budget) | **751.0 ns** | 933.0 ns | **1,242.0 ns** | **1,272,285 rt/s** | **0** |
+| **Real TCP Loopback RTT** (kernel TCP + full FIX 4.4 + mmap journal + `EchoPeer`) | **9.57 µs** | 10.95 µs | **13.91 µs** | **105,393 rt/s** | **0** |
+| **Raw Non-Blocking TCP Loopback Baseline** (`180B -> 200B`, `TCP_NODELAY`) | 7.68 µs | 9.93 µs | 15.83 µs | 124,968 rt/s | **0** |
 
 ---
 
@@ -109,42 +110,38 @@ Workload: Full 912-field FIX 4.4 `NewOrderSingle` (7 scalars including `Price` +
 
 Reproduce (requires `-DNIMBLEFIX_ENABLE_IO_URING=ON` or `--io_uring=y` for the `io_uring` rows):
 ```sh
-cmake -S . -B build-uring -DCMAKE_BUILD_TYPE=Release -DNIMBLEFIX_ENABLE_IO_URING=ON \
+cmake -S . -B build-cmake -DCMAKE_BUILD_TYPE=Release -DNIMBLEFIX_ENABLE_IO_URING=ON \
   -DNIMBLEFIX_BUILD_STANDARD_SCHEMAS=ON -DNIMBLEFIX_BUILD_BENCHMARKS=ON
-cmake --build build-uring --target acceptor-bench -j
-./build-uring/acceptor-bench 2000 20000 8 all
-./build-uring/acceptor-bench 1000 10000 8 sharded
-./build-uring/acceptor-bench 1000 10000 16 sharded
+cmake --build build-cmake --target acceptor-bench -j
+./build-cmake/acceptor-bench 2000 20000 8 all
+./build-cmake/acceptor-bench 1000 10000 8 sharded
+./build-cmake/acceptor-bench 1000 10000 16 sharded
 ```
 
-### Acceptor Tiers & Single-Core `IoBackend` Comparison (`epoll` / `busy_poll` / `io_uring`)
+### Acceptor Tiers & Single-Core `IoBackend` Comparison (`epoll` / `busy_poll` / `io_uring` + `IORING_REGISTER_FILES`)
 
-| Tier / `IoBackend` | 1-Session p50 / p99 | 1-Session Rate (Allocs / 20k) | 8-Session p50 / p99 | 8-Session Aggregate (Allocs / 80k) |
+| Tier / `IoBackend` | 1-Session p50 / p99 | 1-Session Rate (Allocs) | 8-Session p50 / p99 | 8-Session Aggregate (Allocs) |
 | :--- | ---: | ---: | ---: | ---: |
-| **Tier 1: Pre-TCP Acceptor** (`SessionDriver`, 912-field Schema + `send_stream` ER + mmap journal + flush) | **842 ns** / **1.02 µs** *(cool `epoll` build)* · 962 ns (`all` run) | **1,123,600 ord/s** (8*) | — | — |
-| **Tier 2/3: `epoll`** (default, sleeping) | 10.88 µs / 14.54 µs *(cool)* · 14.95 µs (`all`) | 85,888 ord/s (8*) | 29.68 µs / 69.18 µs *(cool)* · 38.39 µs (`all`) | 200,699 ord/s *(cool)* · 156,313 ord/s (`all`, 32–36*) |
-| **Tier 2/3: `busy_poll`** (zero-sleep spin) | **11.56 µs** / **17.75 µs** (`all`) | **81,635 ord/s** (8*) | **37.96 µs** / 93.40 µs (`all`) | 159,385 ord/s (`all`, 36*) |
-| **Tier 2/3: `io_uring`** (two-phase Proactor `RECV`/`SEND`, sleeping) | 14.00 µs / 21.94 µs (`all`) | 65,621 ord/s (8*) | 45.65 µs / **83.71 µs** (`all`) | **164,184 ord/s** (`all`, 32*) |
-
-*\* Measured over the entire steady-state window: 0 per-order allocations; the 8 / 32–36 total allocations (~4 per 4 MiB segment crossing, `0.0004/order`) come exclusively from periodic atomic `.ckp` checkpoint / segment-rotation maintenance.*
+| **Tier 1: Pre-TCP Acceptor** (`SessionDriver`, 912-field Schema + `send_stream` ER + mmap journal + flush) | **781 ns** / **1.01 µs** | **1,218,859 ord/s** (**0**) | — | — |
+| **Tier 2/3: `epoll`** (default, sleeping) | 12.08 µs / 17.12 µs | 76,906 ord/s (**0**) | 33.13 µs / **77.52 µs** | **181,623 ord/s** (**0**) |
+| **Tier 2/3: `busy_poll`** (zero-sleep spin) | **9.97 µs** / **14.32 µs** | **92,558 ord/s** (**0**) | **32.93 µs** / 80.34 µs | 180,402 ord/s (**0**) |
+| **Tier 2/3: `io_uring`** (Proactor `RECV`/`SEND` + `IORING_REGISTER_FILES` / `IOSQE_FIXED_FILE`) | 11.72 µs / 17.79 µs | 78,473 ord/s (**0**) | 50.43 µs / 86.12 µs | 153,671 ord/s (**0**) |
 
 ### Multi-Core `ShardedEngine` Scaling (`acceptor-bench 1000 10000 8/16 sharded`)
-*(Full 912-field `FIX44.xml` strict validation + `NoPartyIDs[1]` + `StreamWriter` `ExecutionReport` + real mmap journal, 1 shared listening port, strict 1-in-flight TCP ping-pong on 8C/16T host shared with client threads. All rows within each session count are captured in the same run.)*
+*(Full 912-field `FIX44.xml` strict validation + `NoPartyIDs[1]` + `StreamWriter` `ExecutionReport` + real mmap journal, 1 shared listening port, strict 1-in-flight TCP ping-pong on 8C/16T host shared with client threads.)*
 
-| Configuration | Sessions | p50 | p99 | p99.9 | Aggregate Throughput | Speedup vs 1-Core | Total Allocs* |
+| Configuration | Sessions | p50 | p99 | p99.9 | Aggregate Throughput | Speedup vs 1-Core | Heap Allocs |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
-| **1-core `Engine` (`epoll`)** | 8 | 39.79 µs | 113.57 µs | 357.34 µs | 150,951 ord/s | 1.00× | 36 |
-| **4-shard `ShardedEngine` (`epoll`, pinned)** | 8 | 19.32 µs | 30.63 µs | 64.06 µs | 383,488 ord/s | **2.54×** (**3.71×** lower p99) | 32 |
-| **4-shard `ShardedEngine` (`epoll` + `hybrid_backoff`, pinned)** | 8 | 18.97 µs | 25.76 µs | **43.29 µs** | 396,827 ord/s | **2.63×** (**4.41×** lower p99) | 32 |
-| **4-shard `ShardedEngine` (`io_uring` + `hybrid_backoff`, pinned)** | 8 | **18.31 µs** | **25.45 µs** | 44.36 µs | **407,095 ord/s** | **2.70×** (**4.46×** lower p99) | 32 |
-| **1-core `Engine` (`epoll`)** | 16 | 89.97 µs | 214.17 µs | 338.46 µs | 148,186 ord/s | 1.00× | 64 |
-| **4-shard `ShardedEngine` (`epoll`, pinned)** | 16 | 36.60 µs | 59.00 µs | 105.12 µs | 425,861 ord/s | **2.87×** (**3.63×** lower p99) | 64 |
-| **4-shard `ShardedEngine` (`epoll` + `hybrid_backoff`, pinned)** | 16 | 36.19 µs | 57.93 µs | **89.31 µs** | 428,623 ord/s | **2.89×** (**3.70×** lower p99) | 68 |
-| **4-shard `ShardedEngine` (`io_uring` + `hybrid_backoff`, pinned)** | 16 | **34.77 µs** | **52.17 µs** | 99.78 µs | **446,798 ord/s** | **3.02×** (**4.11×** lower p99) | 64 |
+| **1-core `Engine` (`epoll`)** | 8 | 32.66 µs | 77.01 µs | 134.33 µs | 183,256 ord/s | 1.00× | **0** |
+| **4-shard `ShardedEngine` (`epoll`, pinned)** | 8 | 16.44 µs | 28.39 µs | 72.69 µs | 448,974 ord/s | **2.45×** (**2.71×** lower p99) | **0** |
+| **4-shard `ShardedEngine` (`epoll` + `hybrid_backoff`, pinned)** | 8 | **16.26 µs** | **21.85 µs** | **30.33 µs** | **464,869 ord/s** | **2.54×** (**3.52×** lower p99) | **0** |
+| **4-shard `ShardedEngine` (`io_uring` + `hybrid_backoff`, pinned)** | 8 | 18.82 µs | 24.30 µs | 35.87 µs | 404,830 ord/s | **2.21×** (**3.17×** lower p99) | **0** |
+| **1-core `Engine` (`epoll`)** | 16 | 87.32 µs | 204.76 µs | 330.57 µs | 153,667 ord/s | 1.00× | **0** |
+| **4-shard `ShardedEngine` (`epoll`, pinned)** | 16 | 36.09 µs | 72.23 µs | 335.87 µs | 415,303 ord/s | **2.70×** (**2.83×** lower p99) | **0** |
+| **4-shard `ShardedEngine` (`epoll` + `hybrid_backoff`, pinned)** | 16 | **33.22 µs** | 57.71 µs | 214.50 µs | **467,875 ord/s** | **3.04×** (**3.55×** lower p99) | **0** |
+| **4-shard `ShardedEngine` (`io_uring` + `hybrid_backoff`, pinned)** | 16 | 35.96 µs | **56.19 µs** | **74.81 µs** | 428,078 ord/s | **2.79×** (**4.42×** lower p99.9) | **0** |
 
-*\* Over 80,000 orders (8 sessions) / 160,000 orders (16 sessions): `0.0004 alloc/order` from 1 segment checkpoint rotation per session; 0 per-order hot-path allocations.*
-
-> **Selection Guide**: `epoll` is the zero-dependency default; `busy_poll` minimizes 1-session RTT on a dedicated core; `io_uring` batches async `RECV`/`SEND` syscalls with two-phase send completion commit (`stage_tx` -> `commit_tx_written`) to boost multi-session throughput and cut p99 tail latency without spinning when idle (and supports `IdleStrategy::hybrid_backoff` with `IORING_SETUP_TASKRUN_FLAG` for the highest multi-core `ShardedEngine` throughput).
+> **Selection Guide**: `epoll` is the zero-dependency default; `busy_poll` minimizes 1-session RTT on a dedicated core; `io_uring` registers active sockets via `IORING_REGISTER_FILES` (`IOSQE_FIXED_FILE`) and batches async `RECV`/`SEND` syscalls with two-phase send completion commit (`stage_tx` -> `commit_tx_written`), delivering tight `p99.9` tail latency across high session counts without spinning when idle.
 
 ---
 
@@ -173,13 +170,52 @@ cmake --build build-cmake --target quickfix-parity-bench -j
 
 | Suite | NimbleFIX (p50 / p99 / alloc) | QuickFIX 1.16.0 (p50 / p99 / alloc) | Speedup (p50) |
 | :--- | :--- | :--- | ---: |
-| **Suite 1: Codec Encode** (`StreamWriter`) | **150 ns** / **161 ns** / **0.00** (6.52M/s) | 1,172 ns / 1,222 ns / 19.00 (849k/s) | **7.81×** |
-| **Suite 1: Codec Encode** (`Fixed`) | **301 ns** / **531 ns** / **0.00** (3.07M/s) | 1,172 ns / 1,222 ns / 19.00 (849k/s) | **3.89×** |
-| **Suite 2: Parse + Full `FIX44.xml` Strict + Typed Read** | **411 ns** / **421 ns** / **0.00** (2.44M/s) | 2,345 ns / 3,858 ns / 15.00 (411k/s) | **5.71×** |
-| **Suite 3: TCP Initiator Ping-Pong RTT** (`DirectInitiator`) | **8.78 µs** / **12.15 µs** / **0.00** (111k rt/s) | 21.26 µs / 35.74 µs / 35.06 (44.4k rt/s) | **2.42×** |
-| **Suite 3: TCP Initiator Ping-Pong RTT** (`Engine busy_poll`) | **10.58 µs** / **15.85 µs** / **0.00** (89.4k rt/s) | 21.26 µs / 35.74 µs / 35.06 (44.4k rt/s) | **2.01×** |
-| **Suite 3: TCP Initiator Ping-Pong RTT** (`Engine epoll`) | **16.54 µs** / **21.32 µs** / **0.00** (59.1k rt/s) | 21.26 µs / 35.74 µs / 35.06 (44.4k rt/s) | **1.29×** |
-| **Suite 4: TCP Acceptor Turnaround RTT** (`Engine busy_poll`) | **9.39 µs** / **13.29 µs** / **0.00** (95.9k ord/s) | 20.74 µs / 32.16 µs / 36.58 (45.5k ord/s) | **2.21×** |
-| **Suite 4: TCP Acceptor Turnaround RTT** (`Engine epoll`) | **11.41 µs** / **17.86 µs** / **0.00** (80.3k ord/s) | 20.74 µs / 32.16 µs / 36.58 (45.5k ord/s) | **1.82×** |
-| **Suite 5: Single-Batch 32-Order Burst** (`DirectInitiator::send()`, `Burst->Recv`) | **49.89 µs** / **99.76 µs** / **0.00** (338k ord/s) | 178.04 µs / 340.85 µs / 28.06 (94.0k ord/s) | **3.57×** |
-| **Suite 5: Single-Batch 32-Order Burst** (`enqueue_stream` + `sendmsg`, `Burst->Recv`) | **12.50 µs** / **17.99 µs** / **0.00** (**1.41M ord/s**) | 178.04 µs / 340.85 µs / 28.06 (94.0k ord/s) | **14.24×** (**15.0×** rate) |
+| **Suite 1: Codec Encode** (`StreamWriter`) | **151 ns** / **161 ns** / **0.00** (6.22M/s) | 1,302 ns / 1,343 ns / 19.00 (765k/s) | **8.62×** |
+| **Suite 1: Codec Encode** (`Fixed`) | **301 ns** / **341 ns** / **0.00** (3.27M/s) | 1,302 ns / 1,343 ns / 19.00 (765k/s) | **4.33×** |
+| **Suite 2: Parse + Full `FIX44.xml` Strict + Typed Read** | **311 ns** / **331 ns** / **0.00** (3.15M/s) | 2,394 ns / 2,725 ns / 15.00 (411k/s) | **7.70×** |
+| **Suite 3: TCP Initiator Ping-Pong RTT** (`DirectInitiator`) | **8.79 µs** / **13.18 µs** / **0.00** (106k rt/s) | 23.56 µs / 32.44 µs / 35.06 (42.4k rt/s) | **2.68×** |
+| **Suite 3: TCP Initiator Ping-Pong RTT** (`Engine busy_poll`) | **10.30 µs** / **17.65 µs** / **0.00** (86.2k rt/s) | 23.56 µs / 32.44 µs / 35.06 (42.4k rt/s) | **2.29×** |
+| **Suite 3: TCP Initiator Ping-Pong RTT** (`Engine epoll`) | **18.47 µs** / **22.95 µs** / **0.00** (54.8k rt/s) | 23.56 µs / 32.44 µs / 35.06 (42.4k rt/s) | **1.28×** |
+| **Suite 4: TCP Acceptor Turnaround RTT** (`Engine busy_poll`) | **9.21 µs** / **14.78 µs** / **0.00** (92.9k ord/s) | 21.46 µs / 35.23 µs / 37.02 (42.2k ord/s) | **2.33×** |
+| **Suite 4: TCP Acceptor Turnaround RTT** (`Engine epoll`) | **11.30 µs** / **20.75 µs** / **0.00** (76.1k ord/s) | 21.46 µs / 35.23 µs / 37.02 (42.2k ord/s) | **1.90×** |
+| **Suite 5: Single-Batch 32-Order Burst** (`DirectInitiator::send()`, `Burst->Recv`) | **51.78 µs** / **101.74 µs** / **0.00** (323k ord/s) | 193.79 µs / 413.54 µs / 28.06 (82.6k ord/s) | **3.74×** |
+| **Suite 5: Single-Batch 32-Order Burst** (`enqueue_stream` + `sendmsg`, `Burst->Recv`) | **13.62 µs** / **18.57 µs** / **0.00** (**1.64M ord/s**) | 193.79 µs / 413.54 µs / 28.06 (82.6k ord/s) | **14.18×** (**19.4×** rate) |
+
+---
+
+## 5. Chronicle-Grade Ceiling, Warmup, High-Concurrency & Soak Suite (`chronicle-bench`)
+
+Reproduce:
+```sh
+cmake --build build-cmake --target chronicle-bench -j
+./build-cmake/chronicle-bench
+```
+
+### Suite 1 & 2: Schema Pruning (`--from-fix-log`), Wire Ceiling & Raw TCP Subtraction (`20,000` samples)
+
+| Workload | p50 | p99 | p99.9 | p99.99 | Throughput | Heap Allocs |
+| :--- | ---: | ---: | ---: | ---: | ---: | :---: |
+| **Standalone Parse + Strict Validate + View** (`Full 912-Field FIX44.xml`, `csum=ON`) | **270.0 ns** | **290.0 ns** | 541.0 ns | 2.69 µs | 3,434,874 msgs/s | **0** |
+| **Standalone Parse + Strict Validate + View** (`Log-Pruned FIX44`, `csum=OFF, ns`) | **260.0 ns** | **271.0 ns** | **481.0 ns** | 3.12 µs | **3,594,399 msgs/s** | **0** |
+| **Pre-TCP `DirectInitiator` Round-Trip** (`Full 912-Field FIX44.xml`, `csum=ON` + mmap journal) | **641.0 ns** | **932.0 ns** | 2.84 µs | 8.69 µs | **1,510,069 rt/s** | **0** |
+| **Raw Non-Blocking TCP Loopback Echo** (`180B -> 200B`, `TCP_NODELAY`) | 4.42 µs | 7.31 µs | 8.35 µs | 15.56 µs | 219,578 rt/s | **0** |
+| **`DirectInitiator<fix44_pruned>` TCP Ping-Pong RTT** (`csum=OFF, ns` + mmap journal) | **5.96 µs** | **8.83 µs** | **10.23 µs** | **15.04 µs** | **163,531 rt/s** | **0** |
+
+*Net FIX Wire + Journal + Fast EchoPeer Overhead over Raw Linux TCP Loopback: **1.54 µs p50** (~**770 ns** per side).*
+
+### Suite 3: Cold-Cache Sparse-Arrival vs `warmup_stream` / `warmup_inbound` (`400` sparse orders, 8 MiB LLC + 256-fn L1i/BTB pollution)
+
+| Mode | p50 | p99 | p99.9 | PMU `cache_misses` / 400 ops | Heap Allocs |
+| :--- | ---: | ---: | ---: | ---: | :---: |
+| **Cold Sparse Arrival** (no warmup before signal) | 1,944 ns | 9,097 ns | 15,439 ns | 369,207 (923/op) | **0** |
+| **Warmup-Protected Sparse Arrival** (`warmup_stream` + `warmup_inbound`) | **1,343–1,773 ns** | **4,027–4,799 ns** (**1.9–3.2×** faster) | **6,752–7,053 ns** (**2.2×** faster) | **213,443** (**-42.2%**) | **0** |
+
+### Suite 4, 5 & 6: Paced 40k/s Open-Loop, 200 Concurrent Sessions, >1M msgs/s & Multi-Segment Soak
+
+| Scenario | p50 | p99 | p99.9 | p99.99 | Sustained Rate | Heap Allocs |
+| :--- | ---: | ---: | ---: | ---: | ---: | :---: |
+| **Suite 4: Paced Open-Loop `40,000 ord/s` (`80k wire msgs/s`)** (`DirectInitiator`, CO-Free `t_sched -> recv`) | **6.83 µs** | **9.92 µs** | **15.15 µs** | 36.38 µs | 40,001 ord/s | **0** |
+| **Suite 5A: `200` Concurrent Active TCP Sessions** (`ShardedEngine` 4 shards, 1 port) | **20.92 µs** | **39.63 µs** | **55.57 µs** | **68.82 µs** | **360,592 ord/s** (721k wire msgs/s) | **0** |
+| **Suite 5B: Multi-Shard Pipelined High-Load** (`ShardedEngine` 8 shards, 16 sessions, batch=64) | **3.38 µs**/ord | **8.80 µs**/ord | 37.74 µs | 76.90 µs | **3,892,842 ord/s** (**7.79M wire msgs/s**) | **0** |
+| **Suite 6A: Multi-Segment Soak — Sync `poll_maintenance()`** (`12k` rt, `64 KiB` segs, ~95 rotations) | 53.29 µs | 171.39 µs | 463.84 µs | 774.47 µs (`max 1,078 µs`) | 17,683 rt/s | **0** |
+| **Suite 6B: Multi-Segment Soak — `journal_async_maintenance=true`** (`12k` rt, ~95 rotations) | **1.90–2.14 µs** | **3.59–4.08 µs** (**42×** lower) | **5.39–5.42 µs** | **10.88–12.79 µs** (`max 51.5 µs`) | **517,728 rt/s** | **0** |

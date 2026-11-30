@@ -79,6 +79,16 @@ public:
             for (auto& event : events_) event.error=ENOMEM;
         }
     }
+    void pause() noexcept {
+        for (auto& event : events_) for (const auto fd : event.descriptors) {
+            if (::ioctl(fd, PERF_EVENT_IOC_DISABLE, 0) < 0) event.error = errno;
+        }
+    }
+    void resume() noexcept {
+        for (auto& event : events_) for (const auto fd : event.descriptors) {
+            if (::ioctl(fd, PERF_EVENT_IOC_ENABLE, 0) < 0) event.error = errno;
+        }
+    }
     void stop() noexcept {
         for (auto& event : events_) for (const auto fd : event.descriptors) {
             if (::ioctl(fd,PERF_EVENT_IOC_DISABLE,0)<0) event.error=errno;

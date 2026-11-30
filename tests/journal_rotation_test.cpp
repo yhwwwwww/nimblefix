@@ -986,6 +986,43 @@ void test_kill_boundaries_for_v2_metadata_and_rotation() {
     }
 }
 
+void test_async_maintenance_rotation_retention_and_recovery() {
+    TempStore store;
+    auto cfg = store.config();
+    cfg.async_maintenance = true;
+    RecordId first_id = 0;
+    {
+        auto opened = Journal::open(cfg);
+        CHECK(opened.ok());
+        if (!opened.ok()) return;
+        auto& journal = opened.value();
+        for (std::uint64_t seq = 1; seq <= 8; ++seq) {
+            auto rec = journal.append(RecordKind::outbound, seq, seq, 0, large_payload());
+            CHECK(rec.ok());
+            if (!rec.ok()) return;
+            if (seq == 1) first_id = rec.value().id;
+            if (journal.needs_maintenance()) {
+                CHECK(journal.poll_maintenance().ok());
+            }
+            if (seq >= 3) {
+                CHECK(journal.set_retention_floor(seq, 0).ok());
+            }
+        }
+        CHECK(journal.flush_maintenance().ok());
+        CHECK(!journal.checkpoint_stale());
+        CHECK(journal.find_record(first_id) == nullptr);
+        CHECK(journal.find_outbound(8) != nullptr);
+    }
+    auto reopened = Journal::open(store.config());
+    CHECK(reopened.ok());
+    if (reopened.ok()) {
+        CHECK(reopened.value().next_outbound_seq() == 9);
+        CHECK(reopened.value().lowest_retained_outbound_seq() == 8);
+        CHECK(reopened.value().find_record(first_id) == nullptr);
+        CHECK(reopened.value().find_outbound(8) != nullptr);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1003,6 +1040,7 @@ int main() {
     test_epoch_audit_budget_is_finite();
     test_missing_audit_after_event_retention_fails_closed();
     test_kill_boundaries_for_v2_metadata_and_rotation();
+    test_async_maintenance_rotation_retention_and_recovery();
     if (failures != 0) {
         std::cerr << failures << " journal rotation test(s) failed\n";
         return 1;

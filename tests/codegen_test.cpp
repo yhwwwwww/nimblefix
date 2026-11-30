@@ -252,6 +252,14 @@ int main(int argc, char** argv) {
             "355=raw\x01" "10=000\x01";
         const auto soh_log = write("session.nfxj", soh_raw);
 
+        const auto obs_detailed = cg::scan_fix_logs_detailed({pipe_log, soh_log});
+        CHECK(obs_detailed.tags_by_msg_type.contains("D") && obs_detailed.tags_by_msg_type.contains("8"));
+        CHECK(obs_detailed.transitions.contains("D"));
+        // Verify empirical transition learning: 0 -> 11=ORD-1 -> 55=AAPL -> 54=1 -> 60=...
+        CHECK(obs_detailed.transitions.at("D").at(0U).at(11U) >= 1U);
+        CHECK(obs_detailed.transitions.at("D").at(11U).at(55U) >= 1U);
+        CHECK(obs_detailed.transitions.at("D").at(55U).at(54U) >= 1U);
+
         const auto obs = cg::scan_fix_logs({pipe_log, soh_log});
         CHECK(obs.contains("D") && obs.contains("8"));
         CHECK(obs.at("D").contains(44) && obs.at("D").contains(448) && obs.at("8").contains(355));

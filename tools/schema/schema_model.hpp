@@ -950,8 +950,15 @@ inline Schema filter_schema_messages(const Schema& schema, const std::vector<std
     return subset;
 }
 
-inline std::map<std::string, std::set<std::uint32_t>> scan_fix_logs(const std::vector<std::filesystem::path>& log_paths) {
-    std::map<std::string, std::set<std::uint32_t>> observed;
+struct LogObservations {
+    std::map<std::string, std::set<std::uint32_t>> tags_by_msg_type;
+    // Per msg_type: prev_tag -> (next_tag -> count); prev_tag == 0 records first non-session body tag.
+    std::map<std::string, std::map<std::uint32_t, std::map<std::uint32_t, std::size_t>>> transitions;
+};
+
+inline LogObservations scan_fix_logs_detailed(const std::vector<std::filesystem::path>& log_paths) {
+    LogObservations obs;
+    const auto& sess_tags = session_or_frame_tags();
     for (const auto& path : log_paths) {
         const std::string data = read_bounded(path, kMaxLogBytes, "FIX log");
         const std::size_t size = data.size();
@@ -977,7 +984,8 @@ inline std::map<std::string, std::set<std::uint32_t>> scan_fix_logs(const std::v
             }
 
             std::string msg_type;
-            std::set<std::uint32_t> tags;
+            std::vector<std::uint32_t> wire_tags;
+            wire_tags.reserve(32);
             std::size_t cursor = delim_pos + 1;
             while (cursor < size) {
                 if (delim == '|' && (data[cursor] == '\n' || data[cursor] == '\r')) break;
@@ -1006,17 +1014,30 @@ inline std::map<std::string, std::set<std::uint32_t>> scan_fix_logs(const std::v
                     while (ve > vb && std::isspace(static_cast<unsigned char>(data[ve - 1]))) --ve;
                     if (ve > vb) msg_type.assign(data.data() + vb, ve - vb);
                 }
-                tags.insert(tag);
+                wire_tags.push_back(tag);
                 cursor = end + 1;
                 if (tag == 10) break;
             }
             if (!msg_type.empty()) {
-                observed[msg_type].insert(tags.begin(), tags.end());
+                auto& tag_set = obs.tags_by_msg_type[msg_type];
+                auto& tr = obs.transitions[msg_type];
+                tag_set.insert(8u);
+                std::uint32_t prev_non_sess = 0;
+                for (const std::uint32_t t : wire_tags) {
+                    tag_set.insert(t);
+                    if (sess_tags.contains(t)) continue;
+                    ++tr[prev_non_sess][t];
+                    prev_non_sess = t;
+                }
             }
             start = std::max(pos + 5, cursor);
         }
     }
-    return observed;
+    return obs;
+}
+
+inline std::map<std::string, std::set<std::uint32_t>> scan_fix_logs(const std::vector<std::filesystem::path>& log_paths) {
+    return scan_fix_logs_detailed(log_paths).tags_by_msg_type;
 }
 
 struct PruneStats {

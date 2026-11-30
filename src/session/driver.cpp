@@ -207,32 +207,6 @@ void format_tag_prefix(std::uint32_t tag, detail::PlanField& field) noexcept {
     return Status::success();
 }
 
-[[nodiscard]] bool parse_utc_millis(std::string_view value, std::int64_t& millis) noexcept {
-    if (!detail::is_valid_utc_timestamp(value)) return false;
-    const auto number = [&value](std::size_t at, std::size_t count) noexcept {
-        unsigned result = 0;
-        for (std::size_t i = 0; i < count; ++i)
-            result = result * 10U + static_cast<unsigned>(value[at + i] - '0');
-        return result;
-    };
-    using namespace std::chrono;
-    const year_month_day date{year{static_cast<int>(number(0, 4))},
-        month{number(4, 2)}, day{number(6, 2)}};
-    if (!date.ok()) return false;
-    const auto second = std::min(number(15, 2), 59U);
-    const auto whole = duration_cast<milliseconds>(sys_days{date}.time_since_epoch() +
-        hours{number(9, 2)} + minutes{number(12, 2)} + seconds{second}).count();
-    unsigned fraction_ms = 0;
-    const auto fractional_digits = value.size() > 17 ? value.size() - 18 : 0;
-    if (fractional_digits != 0) {
-        const auto digits = std::min<std::size_t>(fractional_digits, 3);
-        fraction_ms = number(18, digits);
-        for (std::size_t i = digits; i < 3; ++i) fraction_ms *= 10U;
-    }
-    millis = whole + static_cast<std::int64_t>(fraction_ms);
-    return true;
-}
-
 struct ReplayRange {
     std::uint64_t begin{};
     std::uint64_t end{};
@@ -288,19 +262,66 @@ struct InboundTags {
     std::uint32_t duplicate_tag{};
 };
 
+constexpr std::array<std::uint64_t, 4> make_driver_inbound_tag_mask() noexcept {
+    std::array<std::uint64_t, 4> mask{};
+    constexpr std::array<std::uint32_t, 17> tags{{
+        tag::begin_seq_no, tag::begin_string, tag::end_seq_no, tag::msg_seq_num,
+        tag::msg_type, tag::new_seq_no, tag::poss_dup_flag, tag::sender_comp_id,
+        tag::sending_time, tag::target_comp_id, tag::text, tag::encrypt_method,
+        tag::heart_bt_int, tag::test_req_id, tag::orig_sending_time,
+        tag::gap_fill_flag, tag::reset_seq_num_flag
+    }};
+    for (const std::uint32_t t : tags) {
+        mask[t >> 6U] |= (1ULL << (t & 63U));
+    }
+    return mask;
+}
+constexpr auto kDriverInboundTagMask = make_driver_inbound_tag_mask();
+
 [[nodiscard]] InboundTags extract_inbound_tags(const FlatMessageView& message) noexcept {
     InboundTags out{};
     auto assign = [&](const FieldView*& slot, const FieldView& field) noexcept {
-        if (slot != nullptr && out.duplicate_tag == 0) out.duplicate_tag = field.tag;
+        if (slot != nullptr && out.duplicate_tag == 0) [[unlikely]] out.duplicate_tag = field.tag;
         else if (slot == nullptr) slot = &field;
     };
-    for (const auto& field : message.fields()) {
-        if (field.tag > tag::reset_seq_num_flag) {
-            if (field.tag == tag::last_msg_seq_num_processed) assign(out.peer_ack, field);
-            else if (field.tag == tag::default_appl_ver_id) assign(out.appl_ver, field);
+    const auto fields = message.fields();
+    std::size_t idx = 0;
+    std::size_t end = fields.size();
+    if (end >= 8 && fields[0].tag == tag::begin_string &&
+        fields[1].tag == tag::body_length && fields[2].tag == tag::msg_type &&
+        fields[end - 1].tag == tag::check_sum) [[likely]] {
+        out.begin = &fields[0];
+        out.msg_type = &fields[2];
+        idx = 3;
+        --end;
+        if (fields[3].tag == tag::sender_comp_id && fields[4].tag == tag::target_comp_id &&
+            fields[5].tag == tag::msg_seq_num && fields[6].tag == tag::sending_time) [[likely]] {
+            out.sender = &fields[3];
+            out.target = &fields[4];
+            out.seq = &fields[5];
+            out.sending_time = &fields[6];
+            idx = 7;
+        } else if (fields[3].tag == tag::msg_seq_num && fields[4].tag == tag::sender_comp_id &&
+                   fields[5].tag == tag::sending_time && fields[6].tag == tag::target_comp_id) {
+            out.seq = &fields[3];
+            out.sender = &fields[4];
+            out.sending_time = &fields[5];
+            out.target = &fields[6];
+            idx = 7;
+        }
+    }
+    for (; idx < end; ++idx) {
+        const auto& field = fields[idx];
+        const std::uint32_t tag = field.tag;
+        if (tag >= 256U) {
+            if (tag == tag::last_msg_seq_num_processed) [[unlikely]] assign(out.peer_ack, field);
+            else if (tag == tag::default_appl_ver_id) [[unlikely]] assign(out.appl_ver, field);
             continue;
         }
-        switch (field.tag) {
+        if (((kDriverInboundTagMask[tag >> 6U] >> (tag & 63U)) & 1ULL) == 0ULL) [[likely]] {
+            continue;
+        }
+        switch (tag) {
         case tag::begin_string: assign(out.begin, field); break;
         case tag::msg_type: assign(out.msg_type, field); break;
         case tag::msg_seq_num: assign(out.seq, field); break;
@@ -489,6 +510,7 @@ struct SessionDriver::Impl {
     std::size_t wall_time_size{};
     std::int64_t cached_wall_time_ms{};
     bool cached_wall_time_ms_valid{};
+    detail::UtcDayCache utc_day_cache{};
     bool owner_set{};
     bool replay_active{};
     bool replay_prepared{};
@@ -1202,7 +1224,7 @@ struct SessionDriver::Impl {
 
     [[nodiscard]] Status parse_inbound_header(const InboundTags& tags,
         std::string_view& msg_type, std::uint64_t& sequence, bool& poss_dup,
-        bool& original_time_valid, std::string_view& test_id) const noexcept {
+        bool& original_time_valid, std::string_view& test_id, std::int64_t& sent_ms) noexcept {
         if (tags.duplicate_tag != 0) {
             const auto d = tags.duplicate_tag;
             if (d == tag::begin_string) return Status{ErrorCode::unsupported_protocol, tag::begin_string};
@@ -1225,7 +1247,7 @@ struct SessionDriver::Impl {
             return Status{ErrorCode::identity_mismatch, tag::sender_comp_id};
         if (tags.target == nullptr || tags.target->value != config.local_comp_id)
             return Status{ErrorCode::identity_mismatch, tag::target_comp_id};
-        if (tags.sending_time == nullptr || !detail::is_valid_utc_timestamp(tags.sending_time->value))
+        if (tags.sending_time == nullptr || !utc_day_cache.parse_utc_ms(tags.sending_time->value, sent_ms))
             return Status{ErrorCode::invalid_timestamp, tag::sending_time};
         poss_dup = tags.poss_dup != nullptr && tags.poss_dup->value == "Y";
         if (tags.poss_dup != nullptr && tags.poss_dup->value != "Y" && tags.poss_dup->value != "N")
@@ -1247,16 +1269,14 @@ struct SessionDriver::Impl {
         return Status::success();
     }
 
-    [[nodiscard]] bool sending_time_within_skew(std::string_view sent,
+    [[nodiscard]] bool sending_time_within_skew(std::int64_t sent_ms,
         std::string_view now) noexcept {
         if (!config.settings || !config.settings->check_sending_time) return true;
-        std::int64_t sent_ms{};
-        if (!parse_utc_millis(sent, sent_ms)) return false;
         std::int64_t now_ms{};
         if (cached_wall_time_ms_valid && now == callback_wall_time) {
             now_ms = cached_wall_time_ms;
         } else {
-            if (!parse_utc_millis(now, now_ms)) return false;
+            if (!utc_day_cache.parse_utc_ms(now, now_ms)) return false;
             if (now == callback_wall_time) {
                 cached_wall_time_ms = now_ms;
                 cached_wall_time_ms_valid = true;
@@ -2390,8 +2410,9 @@ struct SessionDriver::Impl {
         std::uint64_t sequence{};
         bool poss_dup = false;
         bool orig_valid = false;
+        std::int64_t sent_ms{};
         if (const auto status = parse_inbound_header(tags, msg_type, sequence,
-                poss_dup, orig_valid, test_id); !status.ok()) return fail(status);
+                poss_dup, orig_valid, test_id, sent_ms); !status.ok()) return fail(status);
 
         std::uint64_t peer_heartbeat_ms = 0;
         std::uint64_t resend_begin = 0;
@@ -2407,9 +2428,7 @@ struct SessionDriver::Impl {
         std::optional<std::uint64_t> inbound_peer_ack{};
         std::string_view logout_text{};
 
-        const auto* sent_time_field = tags.sending_time;
-        if (sent_time_field == nullptr) return fail(Status{ErrorCode::invalid_timestamp, tag::sending_time});
-        if (!sending_time_within_skew(sent_time_field->value, wall_time)) {
+        if (!sending_time_within_skew(sent_ms, wall_time)) {
             const Status stale{ErrorCode::invalid_timestamp, tag::sending_time};
             if (const auto status = send_protocol_reject(sequence, msg_type, stale,
                     reject_reason::sending_time_accuracy_problem, now_ms, wall_time); !status.ok())
@@ -2665,7 +2684,7 @@ struct SessionDriver::Impl {
         if (msg_type == msg_type::logon) {
             const auto safe = encode_safe_logon(message, sequence, poss_dup,
                 orig_valid, tags.orig_time == nullptr ? std::string_view{} : tags.orig_time->value,
-                sent_time_field->value, inbound_peer_ack);
+                tags.sending_time->value, inbound_peer_ack);
             if (!safe.ok()) return fail(safe.status());
             stored_payload = {encode_buffer.data(), safe.value()};
         }
@@ -3220,9 +3239,16 @@ Result<SessionDriver> SessionDriver::create(SessionConfig config, SessionCallbac
         Status path_status{};
         auto path = journal_path_for(config, path_status);
         if (!path_status.ok()) return path_status;
-        auto opened = Journal::open(JournalConfig{path, config.session_key,
-            config.journal_capacity_bytes, config.journal_max_records, config.journal_test_hook,
-            config.journal_segment_bytes, config.journal_max_segments});
+        JournalConfig jcfg{};
+        jcfg.path = path;
+        jcfg.session_key = config.session_key;
+        jcfg.capacity_bytes = config.journal_capacity_bytes;
+        jcfg.max_records = config.journal_max_records;
+        jcfg.test_hook = config.journal_test_hook;
+        jcfg.segment_bytes = config.journal_segment_bytes;
+        jcfg.max_segments = config.journal_max_segments;
+        jcfg.async_maintenance = config.journal_async_maintenance;
+        auto opened = Journal::open(jcfg);
         if (!opened.ok()) return opened.status();
         auto journal = std::move(opened).value();
         auto impl = std::make_unique<Impl>(std::move(config), std::move(callbacks), std::move(journal));
@@ -3472,6 +3498,39 @@ std::uint64_t SessionDriver::next_deadline_ms() const noexcept {
             impl_->config.max_pending_age_ms));
     }
     return deadline;
+}
+
+Result<std::size_t> SessionDriver::warmup_stream_erased(std::string_view msg_type,
+    StreamEncodeFn encode_fn, void* encode_ctx, std::string_view wall_time) noexcept {
+    if (!impl_) return Status{ErrorCode::engine_stopped};
+    if (const auto owner = impl_->claim_owner(); !owner.ok()) return owner;
+    if (msg_type.empty() || is_session_admin(msg_type))
+        return Status{ErrorCode::managed_field, tag::msg_type};
+    if (!detail::is_valid_utc_timestamp(wall_time))
+        return Status{ErrorCode::invalid_timestamp, tag::sending_time};
+    return encode_fn(encode_ctx, impl_->encode_buffer, impl_->session_prefix,
+        impl_->core.next_outbound(), wall_time, impl_->last_processed_seq(), nullptr, nullptr);
+}
+
+Status SessionDriver::warmup_inbound(std::string_view sample_frame) noexcept {
+    if (!impl_) return Status{ErrorCode::engine_stopped};
+    if (const auto owner = impl_->claim_owner(); !owner.ok()) return owner;
+    FlatMessageView message{};
+    if (const auto st = impl_->parse_frame_aux(sample_frame, message); !st.ok()) return st;
+    detail::ParsedFieldIndex warm_index{};
+    message.bind_index(&warm_index);
+    const auto tags = extract_inbound_tags(message);
+    if (tags.duplicate_tag != 0) return Status{ErrorCode::duplicate_field, static_cast<int>(tags.duplicate_tag)};
+    if (tags.sending_time == nullptr) return Status{ErrorCode::invalid_timestamp, tag::sending_time};
+    std::int64_t sent_ms{};
+    detail::UtcDayCache tmp_utc = impl_->utc_day_cache;
+    if (!tmp_utc.parse_utc_ms(tags.sending_time->value, sent_ms))
+        return Status{ErrorCode::invalid_timestamp, tag::sending_time};
+    if (impl_->callbacks.validate_message) {
+        try { return impl_->callbacks.validate_message(message); }
+        catch (...) { return Status{ErrorCode::callback_failed}; }
+    }
+    return Status::success();
 }
 
 std::uint64_t SessionDriver::next_inbound_seq() const noexcept {

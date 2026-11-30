@@ -1,73 +1,103 @@
 # NimbleFIX Roadmap
 
-This document tracks the planned engineering priorities for NimbleFIX, focusing on **single-core hot-path latency** first, followed by **multi-core scalability, operational resilience, and zero-overhead observability**, while keeping the three-layer C++20 core lean and embeddable.
+**English** | [简体中文](roadmap.zh-CN.md)
+
+This document tracks the engineering priorities and architectural scope boundaries for NimbleFIX.
+
+> Related docs: [User Guide](user-guide.md) · [Architecture](architecture.md) · [Support Matrix](session-support.md) · [Benchmarks](benchmarks.md)
 
 ---
 
-## Phase 1 (Current Priority): Single-Core Hot-Path Performance
+## Target & Engineering Philosophy
 
-Goal: Push both outbound encoding and inbound strict parsing/validation firmly into the **sub-microsecond** regime while preserving 0 steady-state heap allocations and FIX protocol correctness.
-
-### 1. [Done] Generated Switch-Based Fused Inbound Validator & O(1) Indexed View
-- **Status**: Implemented and verified across the native C++20 schema compiler (`tools/schema/generate.cpp` / `nimblefix-schema-gen`), `SchemaDescriptor::fast_validate`, `detail::ParsedFieldIndex`, `inspect_frame`/`parse_flat_verified`, inline `Decimal::parse`, `DirectInitiator`, `SessionDriver`, and `Engine`.
-- **Design**:
-  - Codegen emits per-schema `detail_validate::fast_validate_message` with compile-time `switch (tag)` single-pass validation, bitset duplicate & required-field checks, leaf-first repeating group validators, and O(1) `MsgType` dispatch while preserving 100% exact error codes, `ValidationLevel`, and error precedence.
-  - Generation-stamped `detail::ParsedFieldIndex` (zero `memset` per frame) records top-level field wire indices and repeating group boundaries during validation, powering O(1) `{Msg}View` getters (`get_indexed` / `group_indexed`) with transparent fallback for unindexed views.
-  - Prevalidated/builtin-only `WireHints`, zero-division tag & decimal parsing, and single-pass `fast_checksum_bytes` eliminate framing overhead.
-- **Measured Result**: Full 912-field `FIX44.xml` strict parse + validate + typed field & group read dropped from **1,323 ns -> 421 ns p50** (**3.14× faster**, **6.64× faster than QuickFIX 1.16.0** at 2,795 ns, **0 alloc**); Pre-TCP `DirectInitiator` inbound dropped from **972 ns -> 721 ns p50** (**1.39M msgs/s**); **combined pure FIX engine round-trip budget reached 942 ns (0.942 µs, 1.06M rt/s)** — sub-microsecond end-to-end!
-
-### 2. [Done] Zero-Intermediate-Copy Streaming Encoder (`StreamWriter` / `send_stream`)
-- **Status**: Implemented and verified across Layer 0/1/2 (`encode_stream`, `encode_fix44_stream`, `encode_body_stream`, `DirectInitiator::send_stream`/`enqueue_stream`, `DirectSendQueue::try_push_stream`, `SessionContext`/`SessionDriver`/`Sender`/`ProducerLane::send_stream`); legacy `make()` and `Draft` builders removed (`Fixed` preserved).
-- **Measured Result**: Typical `NewOrderSingle` down to **121 ns p50** (0 alloc), `NewOrderSingle + NoPartyIDs[1]` **110–150 ns** (**9.07M msgs/s**, **7.81× faster than QuickFIX 1.16.0**), `DirectInitiator::send_stream` + mmap Journal **220 ns p50** (**4.43M msgs/s**), single-batch 32-order simultaneous TCP burst **1.41M–1.44M ord/s** (**14.24× lower `Burst->Recv` p50 than QuickFIX**).
-
-### 3. [Done] Sub-Millisecond Timestamps (`µs` / `ns`) & Optional Checksum Bypass
-- **Status**: Implemented and verified across `TimestampPrecision` (`milliseconds` / `microseconds` / `nanoseconds`), `FastUtcClock` & `Engine` wall clock, `CodecLimits::verify_checksum` (`true` by default), `DirectInitiatorConfig`, `SessionSettings`, and TOML configuration (`timestamp_precision = "ms" | "us" | "ns"`, `verify_checksum = true | false`).
-- **Safety**: Even when `verify_checksum = false` is explicitly opted into on trusted links, `10=ddd<SOH>` framing syntax and `000..255` range remain strictly enforced.
-
-### 4. [Done] Log-Driven Schema Optimization Tooling (`--from-fix-log`)
-- **Status**: Implemented in the native C++20 schema compiler (`tools/schema/generate.cpp` / `nimblefix-schema-gen`) with `--from-fix-log <path>` (repeatable) and `--keep-all-fields`.
-- **Capabilities**: Scans raw SOH (`\x01`), pipe-delimited (`|`), or binary `.nfxj` journal files to prune unobserved business messages and optional fields/groups while automatically preserving admin messages, required fields, repeating group delimiters, `Header`/`Trailer`, and paired `LENGTH`/`DATA` tags.
+- **Benchmarking beyond QuickFIX**: QuickFIX is retained only as an open-source protocol interoperability gate and legacy baseline. NimbleFIX's real engineering benchmark is **Chronicle FIX** and tier-1 commercial C++ FIX engines (such as OnixS), leveraging native C++20 determinism (zero GC/JIT/safepoint jitter) and a lean ~336 KB embeddable Layer 0 core (`nimblefix_core`).
+- **Extreme low-latency hot path first**: Prioritize single-session / buy-side micro-architectural limits ( ~200 ns single-pass codec/validation, strict lifecycle-wide zero heap allocations, cold-cache tail latency, and Chronicle-grade high-load benchmarks) before expanding gateway control planes and optional high-availability add-ons.
+- **Pay-only-for-what-you-use & hardware-verified changes**: Platform features never bloat Layer 0; hardware-specific kernel-bypass backends are added only when physical NIC hardware is available for end-to-end verification.
 
 ---
 
-## Phase 2: Multi-Core Scalability, Resilience & Observability
+## Phase 3 [Done]: Extreme Low-Latency Hot Path & Chronicle-Grade Benchmarks
 
-### 5. [Done] Initiator Multi-Endpoint Failover (`ConnectionStrategy`)
-- **Status**: Implemented and verified across Layer 0 `DirectInitiator`, Layer 1/2 `Engine` initiators, and TOML configuration (`endpoints = [...]` + `[sessions.connection_strategy]`).
-- **Capabilities**: Shared deterministic `FailoverController` supporting `FailoverPolicy::ordered` (primary-first with `reset_to_primary_on_success`) and `FailoverPolicy::round_robin`, `immediate_failover` (0 ms switch to standby before wrap-around), exponential backoff (`initial_backoff_ms`, `max_backoff_ms`, `backoff_multiplier`), and `max_retries` exhaustion.
+Goal achieved: Pushed full-dictionary strict inbound parsing into the **260–270 ns** regime, eliminated 100% of segment-rotation heap allocations, cut cold-cache sparse-arrival tail latency with dry-run warmup, enabled `io_uring` registered fixed files, and landed the 6-suite `chronicle-bench` high-load/soak harness.
 
-### 6. [Done] Sharded Reactor Multi-Core Scaling & Core Affinity
-- **Status**: Implemented and verified via `<nimblefix/sharded_engine.hpp>` (`ShardedEngine<Schema, Policy>`), `pin_current_thread(int cpu_core)`, `IdleStrategy` (`sleep` / `busy_spin` / `hybrid_backoff`), single-port Logon-route socket handoff (TCP & TLS), and TOML configuration (`shards`, `cpu_cores`, `cpu_core`, `idle_strategy`).
-- **Measured Result** (`acceptor-bench 1000 10000 8/16 sharded`, full 912-field `FIX44.xml` + mmap Journal, 1 shared port, loopback TCP on 8C/16T CPU):
-  - **8 concurrent sessions**: 1-core `epoll` **176k ord/s** (`p99 = 76.91 µs`, `p99.9 = 227.25 µs`) -> 4-shard pinned `hybrid_backoff` **443k ord/s (2.51×)** with **`p99 = 21.27 µs` (3.62× lower)** and **`p99.9 = 28.98 µs` (7.84× lower)**.
-  - **16 concurrent sessions**: 1-core `epoll` **176k ord/s** (`p50 = 75.64 µs`, `p99 = 161.11 µs`) -> 4-shard pinned `hybrid_backoff` **471k ord/s (2.67×)** with **`p50 = 31.19 µs`** and **`p99 = 49.99 µs` (3.22× lower)**.
+### 3.1 [Done] Single-Pass Fused Parser & Expected-Order Fast Path
+- **Implemented**:
+  - **SIMD framing & value lexing**: SSE2 `_mm_sad_epu8` dual-accumulator checksum calculation, pre-framed `8=/9=/35=` & `10=` bypass in `parse_flat_verified`, unrolled 1–4 digit tag lexer, SSE2 16-byte printable+`SOH` scanner tracking `ascii_verified` at zero extra pass cost, split-at-dot `Decimal` parser, branch-free `is_valid_utc_timestamp`, and per-session `UtcDayCache` (`YYYYMMDD` epoch-ms prefix cache).
+  - **Expected-Order & O(1) LUT single-pass validator**: `nimblefix-schema-gen` emits compact `CompiledSchemaPlan` tables with `consteval` O(1) tag-offset LUTs, Expected-Order speculative `next_expected` cursors (seeded from schema order or empirical `--from-fix-log` tag transitions), 128-bit ASCII char-enum masks, and single-pass header/trailer session tag validation.
+- **Verified Result**: Full 912-field `FIX44.xml` strict parse + validate + typed `NoPartyIDs[1]` read dropped from **411 ns** to **270 ns p50** (**260 ns** on log-pruned `FIX44`, **0 allocs**, **7.7–8.2×** faster than QuickFIX); pure pre-TCP session round-trip budget (`DirectInitiator` outbound + inbound + mmap journal) dropped to **641–751 ns p50**; pre-TCP `SessionDriver` Acceptor turnaround dropped from **962 ns** to **781 ns p50**.
 
-### 7. [Done] Zero-Hot-Path-Impact Telemetry Ring & Stage Probes
-- **Status**: Implemented and verified via `<nimblefix/telemetry.hpp>` (`TelemetryWriter`, `TelemetryReader`, lock-free 433-bucket HDR log-linear nanosecond `TelemetryHistogram`), `DirectInitiator`, `Engine`, `ShardedEngine` (shared single `.nfxt` across all shards), TOML configuration (`telemetry_path`, `telemetry_stage_probes`), and `nimblefix telemetry --path <file.nfxt> [--json | --prometheus]`.
-- **Verified Contract**: Per-session state, counters, and 5 stage latency histograms (`read`, `parse`, `validate`, `journal`, `write` with `p50/p90/p99/p99.9/p99.99`) run with **0 steady-state heap allocations, 0 mutex locks, and 0 fsync** on `DirectInitiator`, and are readable out-of-band via read-only `O_RDONLY`/`PROT_READ` mmap from external sidecar tools or Prometheus exporters.
+### 3.2 [Done] Zero Segment-Rotation Allocations & Optional Async Journal Maintenance
+- **Implemented**:
+  - Stack-allocated `FixedPathBuffer` for `.ckp` / `.segN` / `.tmp` paths, pre-reserved `checkpoint_buffer_` with single-pass segment filtering, and `std::shared_ptr<Segment>` recycling across segment rotations.
+  - Optional `JournalConfig::async_maintenance` (`DirectInitiatorConfig::journal_async_maintenance` / `StorageConfig::async_maintenance`) offloading `.ckp` serialization/rename, spare `.seg` `open`/`fallocate`/`mmap`, and retired `.seg` `unlink` onto a background worker while preserving crash-safe `.ckp`-before-`unlink` ordering.
+- **Verified Result**: Strict **`0` heap allocations (`0.0000 alloc/order`)** across 20k–160k multi-session `acceptor-bench` runs and 95-rotation `chronicle-bench` soak runs; `async_maintenance` cuts 95-rotation soak `p99` from **171.4 µs** to **3.59–4.08 µs** (**42×** lower) and `max` from **1,078 µs** to **51.5–57.3 µs**.
 
-### 8. [Done] Cross-Process SPMC Journal Tailing (`JournalTailer`) & Deterministic Replay (`JournalReplayer` / `nimblefix replay`)
-- **Status**: Implemented and verified via `<nimblefix/journal.hpp>` (`JournalTailer`, `JournalTailerConfig`, `JournalTailStart`), `<nimblefix/replay.hpp>` (`JournalReplayer::replay`, `JournalReplayer::replay_to_tcp`, `ReplayOptions` including `wire_hints`, `ReplayDirection`, `ReplayTiming`, `ReplayStats`) and `nimblefix replay --path <session.nfxj> [--session-key KEY] [--direction inbound|outbound|both] [--timing full|original|scaled] [--speed FACTOR] [--seq-from N] [--seq-to M] [--epoch N] [--skip-admin] [--endpoint HOST:PORT] [--json]`.
-- **Capabilities**: Lock-free cross-process read-only SPMC `JournalTailer` (`O_RDONLY`/`PROT_READ`, zero `LOCK_EX` contention, zero writer hot-path overhead, non-blocking segment rotation) powers DropCopy/risk/compliance sidecars as well as live/offline path-based `JournalReplayer` playback (alongside the in-process lease-protected `JournalReader` overload), with nanosecond `52=SendingTime` original/scaled timing or full-speed playback, optional admin/wire-hint filtering and strict frame verification, and direct streaming to either an in-process callback sink or a real TCP endpoint.
+### 3.3 [Done] Full Fast-Path Coverage on Mega-Dictionaries (Unpruned `FIX50SP2.xml`)
+- **Implemented**: Replaced per-message monolithic C++ `switch(tag)` code bloat with data-driven `CompiledSchemaPlan` + `validate_compiled_message` / `validate_compiled_group`, eliminating the legacy 20-message `kCoreFastAppMsgTypes` cap when `group_keys.size() > 128`.
+- **Verified Result**: **100% of all 164 messages and ~1,100 repeating groups** in unpruned `FIXT11.xml + FIX50SP2.xml` now execute on the single-pass compiled fast path and populate O(1) `ParsedFieldIndex` views without performance cliffs.
 
-### 9. [Done] Heterogeneous Multi-Schema Engine & `UnexpectedFieldPolicy`
-- **Status**: Implemented and verified across `schema.hpp`, `settings.hpp` (`SessionSettings::schema`, `schema_wire_hints`, `use_schema<Schema>()` / `use_schema(desc, hints)`, `UnexpectedFieldPolicy`), `Engine`, `ShardedEngine`, `DirectInitiator`, `SessionSnapshot`, and `TelemetrySessionSlot` / Prometheus exposition.
-- **Capabilities**:
-  - Sessions within the same multi-session `Engine<FlatSchema>` (or typed `Engine`) can bind distinct compiled or runtime `SchemaDescriptor`s with merged per-session `WireHints` and independent sender fingerprint verification.
-  - Per-session `UnexpectedFieldPolicy` (`reject` [default, zero hot-path overhead via `fast_validate`], `ignore_with_metric`, `passthrough`) accepts unannounced venue/custom tags while preserving strict required-field, enum, type, ordering, and repeating-group validation.
+### 3.4 [Done] Cold-Cache Dry-Run Warmup & Linux `io_uring` Registered Resources
+- **Implemented**:
+  - Zero-allocation, zero-side-effect `warmup_stream<Message>()`, `warmup()`, and `warmup_inbound()` on `DirectInitiator` and `SessionDriver` (exercising `StreamWriter` formatting, header/timestamp assembly, SSE2 checksum, and inbound parser/LUT/validator into scratch buffers without advancing `MsgSeqNum`, touching the journal, or writing to the socket).
+  - Automatic `IORING_REGISTER_FILES` (`io_uring_register_files_sparse` with fallback) + `IOSQE_FIXED_FILE` slot management and `user_data` async cancellation in `IoUringBackend` (`IoBackendConfig::uring_register_files = true`).
+  - Standard nonblocking POSIX sockets remain transparently compatible with Solarflare/AMD OpenOnload (`LD_PRELOAD=libonload.so`); hardware-specific `TCPDirect (zf)` remains deferred until physical NIC hardware is available.
+- **Verified Result**: Under 8 MiB LLC + 256-function L1i/BTB cache pollution (`chronicle-bench`), periodic `warmup_stream` + `warmup_inbound` cuts hardware `cache_misses` on the FIX execution path by **42.2%** and reduces sparse-arrival `p99` by **1.9–3.2×** (`p99.9` **14.8 µs -> 6.1–7.1 µs**, **0 allocs**). Single-session `io_uring` Acceptor RTT improved from **14.00 µs** to **11.72 µs p50**.
 
-### 10. [Done] Operational Production Controls & Low-Latency Socket Tuning
-- **Status**: Implemented and verified across `SessionSchedule`, `SessionDriver`, `DirectInitiator`, `Engine`, `ShardedEngine`, `TcpStream`, `TcpListener`, and `TcpTransport`.
-- **Capabilities**:
-  - Opt-in schedule-boundary EOD/BOD sequence reset (`SessionSchedule::reset_on_schedule_boundary`, `window_id()`) with audited `epoch_reset` transitions.
-  - Thread-safe runtime session admin controls (`request_logout`, `request_reconnect`, `request_sequence_reset`, durable O(1) `adjust_sequences` with GapFill replay support across adjusted ranges) on `Engine`, `ShardedEngine`, `SessionDriver`, and `DirectInitiator`.
-  - Local source IP/port binding & low-latency socket tuning (`SocketOptions`: `local_bind_ip`, `local_bind_port`, best-effort `so_busy_poll_us`, `tcp_quickack`, `send_buffer_bytes`, `recv_buffer_bytes`).
+### 3.5 [Done] Chronicle-Grade High-Load & Soak Benchmark Suite (`chronicle-bench`)
+- **Implemented**: Added `bench/chronicle_bench.cpp` and CMake `FIX_LOGS` integration (`nimblefix_generate_schema(... FIX_LOGS ...)`), covering:
+  - Raw Non-Blocking TCP Loopback Echo (**4.42 µs p50**) vs `DirectInitiator<fix44_pruned>` TCP RTT (**5.97 µs p50 / 8.83 µs p99**, **1.55 µs** combined two-party FIX + journal overhead, **0 allocs**).
+  - Paced Open-Loop **40,000 orders/s** (**80,000 wire msgs/s**) Coordinated-Omission-Free `t_sched -> recv` RTT: **6.83 µs p50 / 9.92 µs p99 / 15.15 µs p99.9** (**0 allocs**).
+  - **200 concurrent active TCP sessions** on 1 shared `ShardedEngine` port (**20.92 µs p50 / 39.63 µs p99**, **360k ord/s = 721k wire msgs/s**, **0 allocs**) and **8-shard pipelined gateway throughput** reaching **3.89M orders/s** (**7.79M wire FIX msgs/s**, **0 allocs**).
 
 ---
 
-## Explicit Scope Boundaries (Non-Goals for Core)
+## Phase 4 (Future): Production Venue Customization & Dynamic Gateway Control Plane
 
-To keep NimbleFIX fast, auditable, and embeddable (~336 KB Layer 0 core), the following are intentionally **outside** the core library scope:
-- **Cross-host distributed HA / Raft journal replication**: If needed later, should live in an optional Layer 3 replication module rather than coupling into Layer 0/1.
-- **FIX Router DSL / Version Translation / Rule-Based Drop Copy**: Better built as standalone applications/examples on top of NimbleFIX.
-- **Web Management UI & Non-FIX Protocols (e.g., ITCH)**: Out-of-process tools can consume the telemetry/control interfaces; non-FIX binary market data protocols belong in separate libraries.
+### 4.1 [Planned] Dynamic Outbound Session/Admin Hooks (`SessionMessageProvider` Equivalent)
+- Allow zero-allocation / lightweight per-message callbacks when constructing outbound `Logon` (and `Logout`/`Reject`) frames on every connect/reconnect attempt, enabling dynamic HMAC-SHA256 / Ed25519 signing over live `SendingTime` and `MsgSeqNum` values required by modern crypto and derivatives venues.
+
+### 4.2 [Planned] Runtime Dynamic Session Management, Accept Filtering & Timezone/Chained Schedules
+- **Dynamic session lifecycle**: Add/remove sessions at runtime without restarting `Engine` / `ShardedEngine`, plus explicit `activate` / `deactivate` operational pause states.
+- **Accept filtering & handshake isolation**: Support IP/CIDR allowlists and connection rate limits at raw TCP `accept()` time prior to TLS handshakes, and isolate `Logon`/TLS handshake storms from steady-state trading shards.
+- **Timezone & chained schedules**: Extend `SessionSchedule` with IANA timezone / automatic DST handling and multi-segment chained windows.
+
+---
+
+## Phase 5 (Optional Layer 3 Ecosystem): Cross-Host Standby Replication & Tooling
+
+To keep `nimblefix_core` lean, the following belong in **optional Layer 3 modules, CLI subcommands, or standalone applications**:
+
+### 5.1 [Planned] Primary-Standby `.nfxj` Journal Replication (Optional `nimblefix_ha`)
+- **Split-brain-free controlled failover**: Mirror Chronicle FIX's pragmatic HA model—stream `.nfxj` journal records from Primary to Standby with controlled promotion rather than automatic distributed leader election.
+- **Async & sync ack modes**: Use lock-free `JournalTailer` for zero-hot-path-impact asynchronous replication by default, with an optional synchronous replica-ack hook before wire transmission for zero-message-loss deployments.
+- **Symmetric role swap for failback**: When Standby promotes to Primary, a recovered former Primary restarts as a Standby sink and catches up via reverse `.nfxj` replication (`B -> A`). Replicating raw journal records (outbound frames, inbound processed sequence cursors, and epoch transitions)—rather than business-only DropCopy—preserves full sequence continuity and `ResendRequest` history across failback.
+
+### 5.2 [Planned] Human-Readable Journal Query CLI, Live Control Socket & Reference Router
+- **Human-readable query & live tail**: Add tag/expression filtering, schema enum name decoding, and live `tail` to the `nimblefix` CLI.
+- **Local control socket (`nimblefix ctl`)**: Expose runtime session admin actions over an optional local Unix domain socket.
+- **Standalone reference FIX Router / DropCopy gateway**: Build a tag-rule routing and DropCopy reference application on top of `ShardedEngine`, `FlatMessageView`, and `JournalTailer` outside the core library.
+
+---
+
+## Completed Milestones Archive (v0.4.0 Baseline)
+
+### Phase 1 [Done]: Single-Core Sub-Microsecond Hot Path
+1. **[Done] Generated `switch(tag)` Inbound Validator & O(1) Indexed View**: `nimblefix-schema-gen` emits single-pass `fast_validate_message` + generation-stamped `ParsedFieldIndex`; full 912-field `FIX44.xml` strict parse + validate + read reached **411 ns p50** (0 alloc, 5.7× faster than QuickFIX).
+2. **[Done] Zero-Intermediate-Copy Streaming Encoder (`StreamWriter` / `send_stream`)**: Writes directly into wire buffers or `Journal::reserve()` slots with native `if`/`for`, `std::optional`, dynamic `w.header()`, and nested repeating groups (**110–150 ns p50**, 0 alloc, 7.8× faster than QuickFIX).
+3. **[Done] Sub-Millisecond Timestamps (`ms` / `us` / `ns`) & Optional Checksum Bypass**: Per-session `TimestampPrecision` and `verify_checksum = false` (retaining framing syntax checks).
+4. **[Done] Log-Driven Schema Optimization (`--from-fix-log`)**: Prunes unobserved messages and optional fields/groups from SOH, pipe-delimited `|`, or `.nfxj` logs.
+
+### Phase 2 [Done]: Multi-Core Scalability, Resilience & Observability
+5. **[Done] Initiator Multi-Endpoint Failover (`ConnectionStrategy`)**: Ordered primary/backup and round-robin failover with immediate standby switch and exponential backoff.
+6. **[Done] `ShardedEngine` Multi-Core Scaling & Core Affinity**: Single-port Logon-routed socket handoff across pinned reactor shards with `IdleStrategy` (**447k ord/s** across 16 sessions on 4 shards, **4.1× lower p99**).
+7. **[Done] Zero-Hot-Path-Impact `.nfxt` Telemetry & Stage Histograms**: Lock-free single-writer session counters and 5 stage nanosecond HDR histograms (`read`/`parse`/`validate`/`journal`/`write`) with JSON / Prometheus export.
+8. **[Done] Cross-Process SPMC `JournalTailer` & Deterministic `JournalReplayer`**: Lock-free `O_RDONLY` live/offline tailing and full-speed / `SendingTime`-paced replay to callbacks or TCP endpoints.
+9. **[Done] Heterogeneous Multi-Schema Engine, Combined `FIXT11+FIX50SP2` & `UnexpectedFieldPolicy`**: Per-session schema binding and `reject` / `ignore_with_metric` / `passthrough` policies.
+10. **[Done] Operational Production Controls & Low-Latency Socket Tuning**: Opt-in `reset_on_schedule_boundary`, thread-safe `request_logout` / `request_reconnect` / `request_sequence_reset` / `adjust_sequences`, and `SocketOptions` (`local_bind_ip`/`port`, `TCP_QUICKACK`, `SO_BUSY_POLL`, buffer sizes).
+
+---
+
+## Explicit Non-Goals for Core
+
+- **Automatic distributed leader election (Raft/Paxos)**: Cross-host HA belongs in an optional Layer 3 replication module with controlled promotion to avoid split-brain complexity inside `nimblefix_core`.
+- **Built-in Web Management UI & Non-FIX Binary Protocols (e.g., ITCH)**: Out-of-process tools can consume the telemetry and control interfaces; non-FIX market-data protocols belong in separate libraries.

@@ -151,6 +151,60 @@ inline void put_u64(unsigned char* destination, std::uint64_t value) noexcept {
     return {ErrorCode::io_error, 0, offset};
 }
 
+struct FixedPathBuffer {
+    std::array<char, 4224> data{};
+    std::size_t size{};
+
+    [[nodiscard]] const char* c_str() const noexcept { return data.data(); }
+    [[nodiscard]] std::string_view view() const noexcept { return {data.data(), size}; }
+
+    [[nodiscard]] bool assign(std::string_view text) noexcept {
+        if (text.size() >= data.size()) return false;
+        if (!text.empty()) std::memcpy(data.data(), text.data(), text.size());
+        data[text.size()] = '\0';
+        size = text.size();
+        return true;
+    }
+
+    [[nodiscard]] bool append(std::string_view text) noexcept {
+        if (text.size() >= data.size() - size) return false;
+        if (!text.empty()) std::memcpy(data.data() + size, text.data(), text.size());
+        size += text.size();
+        data[size] = '\0';
+        return true;
+    }
+
+    [[nodiscard]] bool append_u64(std::uint64_t value) noexcept {
+        if (data.size() - size < 24) return false;
+        const auto r = std::to_chars(data.data() + size, data.data() + data.size() - 1, value);
+        if (r.ec != std::errc{}) return false;
+        size = static_cast<std::size_t>(r.ptr - data.data());
+        data[size] = '\0';
+        return true;
+    }
+};
+
+[[nodiscard]] inline bool format_checkpoint_path(FixedPathBuffer& out, std::string_view base) noexcept {
+    return out.assign(base) && out.append(".ckp");
+}
+
+[[nodiscard]] inline bool format_segment_path(FixedPathBuffer& out,
+                                              std::string_view base,
+                                              std::uint32_t index) noexcept {
+    return out.assign(base) && out.append(".seg") && out.append_u64(index);
+}
+
+[[nodiscard]] inline std::uint64_t next_temp_file_seq() noexcept {
+    static std::atomic<std::uint64_t> counter{1};
+    return counter.fetch_add(1, std::memory_order_relaxed);
+}
+
+[[nodiscard]] inline bool format_temp_path(FixedPathBuffer& out, std::string_view target) noexcept {
+    static const std::uint64_t cached_pid = static_cast<std::uint64_t>(::getpid());
+    return out.assign(target) && out.append(".tmp.") && out.append_u64(cached_pid) &&
+           out.append(".") && out.append_u64(next_temp_file_seq());
+}
+
 [[nodiscard]] inline std::string segment_path(std::string_view base, std::uint32_t index) {
     std::string path(base);
     path += ".seg";
@@ -159,12 +213,11 @@ inline void put_u64(unsigned char* destination, std::uint64_t value) noexcept {
 }
 
 [[nodiscard]] inline std::string make_temp_path(std::string_view target) {
-    static std::atomic<std::uint64_t> counter{1};
     std::string temp(target);
     temp += ".tmp.";
     temp += std::to_string(::getpid());
     temp += '.';
-    temp += std::to_string(counter.fetch_add(1, std::memory_order_relaxed));
+    temp += std::to_string(next_temp_file_seq());
     return temp;
 }
 

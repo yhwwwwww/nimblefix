@@ -22,6 +22,7 @@
 #include "alloc_audit.hpp"
 
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <sys/socket.h>
@@ -681,6 +682,117 @@ bool run_tcp_bench(std::size_t warmup, std::size_t samples, LatencyStats& tcp_ou
     return true;
 }
 
+bool run_raw_tcp_baseline(std::size_t warmup, std::size_t samples, LatencyStats& raw_out) {
+    int listen_fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (listen_fd < 0) return false;
+    int one = 1;
+    ::setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    if (::bind(listen_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0 ||
+        ::listen(listen_fd, 4) != 0) {
+        ::close(listen_fd);
+        return false;
+    }
+    socklen_t len = sizeof(addr);
+    if (::getsockname(listen_fd, reinterpret_cast<sockaddr*>(&addr), &len) != 0) {
+        ::close(listen_fd);
+        return false;
+    }
+    constexpr std::size_t req_bytes = 180;
+    constexpr std::size_t rep_bytes = 200;
+
+    std::thread peer([listen_fd] {
+        int fd = ::accept(listen_fd, nullptr, nullptr);
+        if (fd < 0) return;
+        int nodelay = 1;
+        ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+        std::array<char, 512> rx{};
+        std::array<char, rep_bytes> tx{};
+        tx.fill('R');
+        while (true) {
+            std::size_t got = 0;
+            while (got < req_bytes) {
+                const ssize_t n = ::recv(fd, rx.data() + got, req_bytes - got, 0);
+                if (n <= 0) { ::close(fd); return; }
+                got += static_cast<std::size_t>(n);
+            }
+            std::size_t sent = 0;
+            while (sent < rep_bytes) {
+                const ssize_t w = ::send(fd, tx.data() + sent, rep_bytes - sent, MSG_NOSIGNAL);
+                if (w <= 0) { ::close(fd); return; }
+                sent += static_cast<std::size_t>(w);
+            }
+        }
+    });
+
+    int cli = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (cli < 0 || ::connect(cli, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+        if (cli >= 0) ::close(cli);
+        ::shutdown(listen_fd, SHUT_RDWR);
+        ::close(listen_fd);
+        peer.join();
+        return false;
+    }
+    ::setsockopt(cli, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    const int flags = ::fcntl(cli, F_GETFL, 0);
+    ::fcntl(cli, F_SETFL, flags | O_NONBLOCK);
+
+    std::array<char, req_bytes> req{};
+    req.fill('O');
+    std::array<char, rep_bytes> rep{};
+
+    auto roundtrip = [&]() noexcept -> bool {
+        std::size_t sent = 0;
+        while (sent < req_bytes) {
+            const ssize_t w = ::send(cli, req.data() + sent, req_bytes - sent, MSG_NOSIGNAL);
+            if (w > 0) sent += static_cast<std::size_t>(w);
+            else if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) continue;
+            else return false;
+        }
+        std::size_t got = 0;
+        while (got < rep_bytes) {
+            const ssize_t n = ::recv(cli, rep.data() + got, rep_bytes - got, 0);
+            if (n > 0) got += static_cast<std::size_t>(n);
+            else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) continue;
+            else return false;
+        }
+        return true;
+    };
+
+    for (std::size_t i = 0; i < warmup; ++i) {
+        if (!roundtrip()) { ::close(cli); ::close(listen_fd); peer.join(); return false; }
+    }
+    std::vector<std::uint64_t> rtt_ns;
+    rtt_ns.reserve(samples);
+    const std::uint64_t t_start = now_ns();
+    for (std::size_t i = 0; i < samples; ++i) {
+        const std::uint64_t t0 = now_ns();
+        if (!roundtrip()) { ::close(cli); ::close(listen_fd); peer.join(); return false; }
+        const std::uint64_t t1 = now_ns();
+        rtt_ns.push_back(t1 - t0);
+    }
+    const std::uint64_t wall_ns = now_ns() - t_start;
+    ::close(cli);
+    ::shutdown(listen_fd, SHUT_RDWR);
+    ::close(listen_fd);
+    peer.join();
+
+    raw_out = compute_stats(rtt_ns, 0);
+    const double rate = (static_cast<double>(samples) * 1e9) / static_cast<double>(wall_ns);
+    std::cout << "\n=== Raw Non-Blocking TCP Loopback Baseline (180B -> 200B, TCP_NODELAY, "
+              << samples << " samples) ===\n"
+              << std::fixed << std::setprecision(3)
+              << "  p50  = " << raw_out.p50_ns / 1000.0 << " us\n"
+              << "  p95  = " << raw_out.p95_ns / 1000.0 << " us\n"
+              << "  p99  = " << raw_out.p99_ns / 1000.0 << " us\n"
+              << "  p99.9= " << raw_out.p999_ns / 1000.0 << " us\n"
+              << "  rate = " << static_cast<std::uint64_t>(rate) << " round-trips/sec\n";
+    return true;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -695,13 +807,18 @@ int main(int argc, char** argv) {
     LatencyStats tcp{};
     if (!run_tcp_bench(warmup, samples, tcp)) return 3;
 
+    LatencyStats raw_tcp{};
+    if (!run_raw_tcp_baseline(warmup, samples, raw_tcp)) return 4;
+
     const double fix_share_pct = tcp.p50_ns > 0.0 ? (pre_tcp.p50_ns * 100.0 / tcp.p50_ns) : 0.0;
+    const double net_overhead_ns = std::max(0.0, tcp.p50_ns - raw_tcp.p50_ns);
     std::cout << "\n=== Breakdown (p50) ===\n"
               << std::fixed << std::setprecision(3)
-              << "  Pure FIX engine (pre-TCP) : " << pre_tcp.p50_ns / 1000.0 << " us ("
+              << "  Pure FIX engine (pre-TCP)       : " << pre_tcp.p50_ns / 1000.0 << " us ("
               << std::setprecision(1) << pre_tcp.p50_ns << " ns, " << fix_share_pct << "% of TCP RTT)\n"
               << std::setprecision(3)
-              << "  Kernel TCP + EchoPeer     : " << (tcp.p50_ns - pre_tcp.p50_ns) / 1000.0 << " us ("
-              << std::setprecision(1) << (100.0 - fix_share_pct) << "% of TCP RTT)\n";
+              << "  Raw Non-Blocking TCP Loopback   : " << raw_tcp.p50_ns / 1000.0 << " us\n"
+              << "  NimbleFIX TCP RTT - Raw TCP RTT : " << net_overhead_ns / 1000.0 << " us ("
+              << std::setprecision(1) << net_overhead_ns << " ns incl. EchoPeer FIX codec)\n";
     return 0;
 }

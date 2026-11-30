@@ -181,6 +181,7 @@ void test_runtime_and_operational_snippets() {
     dcfg.remote_comp_id = "EXCH";
     dcfg.timestamp_precision = nf::TimestampPrecision::microseconds;
     dcfg.check_sending_time = false;
+    dcfg.journal_async_maintenance = true;
 
     auto init = nf::DirectInitiator<fix::Schema, TradingHandler>::open(dcfg).value();
     CHECK(init.connect().ok());
@@ -189,6 +190,14 @@ void test_runtime_and_operational_snippets() {
         (void)init.reconnect_if_due();
         return init.is_active();
     }));
+
+    const auto seq_pre_warm = init.next_outbound_seq();
+    CHECK(init.warmup_stream<fix::NewOrderSingle>([](auto& w) {
+        w.cl_ord_id("WARM").symbol("AAPL").side('1')
+         .transact_time("20261125-09:30:00.000000")
+         .order_qty(nf::Decimal{100, 0}).ord_type('1');
+    }).ok());
+    CHECK(init.next_outbound_seq() == seq_pre_warm);
 
     CHECK(init.send_stream<fix::NewOrderSingle>([](auto& w) {
         w.cl_ord_id("ORD-1").symbol("AAPL").side('1')
@@ -228,8 +237,12 @@ void test_runtime_and_operational_snippets() {
     ecfg.storage.journal_capacity_bytes = 512 * 1024;
     ecfg.storage.journal_max_records = 2048;
     ecfg.storage.segment_bytes = 128 * 1024;
+    ecfg.storage.async_maintenance = true;
     ecfg.io_backend = nf::IoBackendConfig::epoll();
     ecfg.io_backend.idle_strategy = nf::IdleStrategy::sleep;
+    const auto uring_cfg = nf::IoBackendConfig::io_uring(256, false, 500, nf::IdleStrategy::hybrid_backoff,
+                                                         10'000, 1'000, true, 1024);
+    CHECK(uring_cfg.uring_register_files && uring_cfg.uring_max_registered_files == 1024);
 
     auto gw = nf::Engine<nf::FlatSchema, nf::Inline>::create(ecfg).value();
     std::atomic<int> gw_fills{0};

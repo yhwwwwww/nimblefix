@@ -4,7 +4,7 @@
 
 一个面向低延迟交易系统的现代 C++20 FIX 协议库，支持 FIX 4.2、4.3、4.4 与 FIXT 1.1 / 5.0 SP2。围绕确定性的亚微秒热路径设计，实现稳态零堆分配、分段 mmap 持久化与崩溃自动恢复。
 
-[使用手册](docs/user-guide.zh-CN.md) · [架构设计](docs/architecture.zh-CN.md) · [支持边界矩阵](docs/session-support.zh-CN.md) · [性能基准](docs/benchmarks.zh-CN.md)
+[使用手册](docs/user-guide.zh-CN.md) · [架构设计](docs/architecture.zh-CN.md) · [支持边界矩阵](docs/session-support.zh-CN.md) · [性能基准](docs/benchmarks.zh-CN.md) · [演进路线图](docs/roadmap.zh-CN.md)
 
 ---
 
@@ -93,16 +93,17 @@ auto write_order = [&](auto& w) {
 
 | 基准项 | NimbleFIX (p50 / p99) | 吞吐 | 堆分配 |
 | :--- | ---: | ---: | :---: |
-| **流式编码**（`NewOrderSingle` + `NoPartyIDs[1]`，3 个参与方字段） | **110 ns** / **120 ns** | 9.07M msgs/s | 0 |
-| **解析 + 全量 `FIX44.xml` 严格校验 + 读取**（Header + Body + Trailer） | **411 ns** / **421 ns** | 2.44M msgs/s | 0 |
-| **纯引擎 Pre-TCP Acceptor 往返**（`SessionDriver` + mmap 日志） | **842 ns** / **1.02 µs** | 1.12M ord/s | 0/msg *（20k 笔中 8 次分段 checkpoint）* |
-| **本机 TCP Ping-Pong RTT**（`DirectInitiator`） | **8.63 µs** / **12.20 µs** | 111k rt/s | 0 |
-| **本机 TCP Ping-Pong RTT**（`Engine` Acceptor，`busy_poll`） | **9.39 µs** / **13.29 µs** | 96k ord/s | 0 |
-| **单批 32 笔同时到达爆发**（`enqueue_stream` + `sendmsg`，`Burst->Recv`） | **12.56 µs** / **17.05 µs** | 1.44M ord/s | 0 |
-| **开放循环定时突发**（`DirectSendQueue`，64k 目标 ord/s，`t_recv - t_sched`） | **15.86 µs** / **24.11 µs** | 64.3k ord/s | 0 |
-| **4 分片 `ShardedEngine` Acceptor**（`io_uring` + `hybrid_backoff`，16 会话，单端口） | **34.77 µs** / **52.17 µs** | **447k ord/s** | 0/msg *（160k 笔中 64 次分段 checkpoint）* |
+| **流式编码**（`NewOrderSingle` + `NoPartyIDs[1]`，3 个参与方字段） | **120 ns** / **150 ns** | 8.38M msgs/s | **0** |
+| **解析 + 全量 `FIX44.xml` 严格校验 + 读取**（Header + Body + Trailer） | **270 ns** / **290 ns** | 3.43M msgs/s | **0** |
+| **纯引擎 Pre-TCP `DirectInitiator` 会话往返**（`send_stream` + `poll_once` + mmap 日志） | **641 ns** / **932 ns** | 1.51M rt/s | **0** |
+| **纯引擎 Pre-TCP Acceptor 往返**（`SessionDriver` + mmap 日志） | **781 ns** / **1.01 µs** | 1.22M ord/s | **0** |
+| **本机 TCP Ping-Pong RTT**（`DirectInitiator<fix44_pruned>` · Raw TCP = `4.42 µs`） | **5.96 µs** / **8.83 µs** | 164k rt/s | **0** |
+| **定时开放循环 `40k ord/s`（`80k msgs/s`）**（`DirectInitiator`，无 CO `t_sched -> recv`） | **6.83 µs** / **9.92 µs** | 40.0k ord/s | **0** |
+| **单批 32 笔同时到达爆发**（`enqueue_stream` + `sendmsg`，`Burst->Recv`） | **12.56 µs** / **17.05 µs** | 1.44M ord/s | **0** |
+| **单端口 `200` 并发活跃 TCP 会话**（4 分片 `ShardedEngine`） | **20.92 µs** / **39.63 µs** | 361k ord/s | **0** |
+| **8 分片流水线高压网关**（`ShardedEngine`，16 会话，批大小 64） | **3.38 µs** / **8.80 µs** *（均摊/笔）* | **389 万 ord/s**（**779 万 msgs/s**） | **0** |
 
-在严格同口径对比 QuickFIX 1.16.0（通过 12 组 Header/Trailer/Body 校验一致性门禁、同一 `FIX44.xml` 严格校验、`MaxLatency=120` 与磁盘持久化）中：编码快 **7.8×**，解析校验快 **5.7×**，TCP 往返延迟低 **2.4×**，32 笔同时到达爆发延迟低 **14.2×**。
+在严格同口径对比 QuickFIX 1.16.0（通过 12 组 Header/Trailer/Body 校验一致性门禁、同一 `FIX44.xml` 严格校验、`MaxLatency=120` 与磁盘持久化）中：编码快 **8.6×**，解析校验快 **7.7–8.2×**，TCP 往返延迟低 **2.7×**，32 笔同时到达爆发延迟低 **14.2×**；且在每笔稳态热路径与跨段 checkpoint 轮转全程均保持严格 **0** 次堆分配。
 
 ---
 
@@ -142,9 +143,10 @@ target_link_libraries(my_trader PRIVATE NimbleFIX::nimblefix_core)
 # target_link_libraries(my_trader PRIVATE NimbleFIX::nimblefix_core_tls)
 # target_link_libraries(my_gateway PRIVATE NimbleFIX::nimblefix)
 
-# 可选：将自定义或多文件联合 FIX XML 字典（如 FIXT11.xml + FIX50SP2.xml）编译为强类型 C++20 头文件：
+# 可选：将自定义、多文件联合（FIXT11 + FIX50SP2）或日志驱动裁剪的 FIX XML 字典编译为强类型 C++20 头文件：
 nimblefix_generate_schema(TARGET my_venue_schema NAMESPACE my::venue
     HEADER venue.hpp XML_FILES "${CMAKE_CURRENT_SOURCE_DIR}/venue.xml")
+# 可选日志裁剪与预期字段顺序优化：FIX_LOGS "${CMAKE_CURRENT_SOURCE_DIR}/session.log"
 # 若使用 FIXT 1.1 + FIX 5.0 SP2：XML_FILES ".../FIXT11.xml" ".../FIX50SP2.xml"
 target_link_libraries(my_trader PRIVATE my_venue_schema)
 ```

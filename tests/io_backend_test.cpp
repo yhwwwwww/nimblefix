@@ -1008,6 +1008,61 @@ void test_proactor_send_commit_contract() {
     }
 }
 
+void test_io_uring_registered_fixed_files() {
+    auto created = nf::detail::create_io_backend(nf::IoBackendConfig::io_uring(64, false, 500,
+        nf::IdleStrategy::sleep, 1000, 100, true, 32));
+    CHECK(created.ok());
+    if (!created.ok()) return;
+    auto backend = std::move(created).value();
+    CHECK(backend->registered_file_count() == 0);
+    // Bind SINGLE_ISSUER ring to this owner thread (mirrors Engine::run() initial wait).
+    std::array<nf::detail::IoCompletion, 8> comps{};
+    CHECK(backend->wait(comps, 0) == 0);
+
+    int sv[2]{-1, -1};
+    CHECK(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, sv) == 0);
+    if (sv[0] < 0) return;
+
+    nf::detail::IoTag rx_tag{};
+    nf::detail::IoTag tx_tag{};
+    std::array<char, 64> rx_buf{};
+    constexpr std::string_view payload = "8=FIX.4.4\x01" "9=5\x01" "35=0\x01" "10=163\x01";
+
+    CHECK(backend->submit_recv(rx_tag, sv[0], rx_buf));
+    CHECK(backend->submit_send(tx_tag, sv[1], payload));
+    CHECK(rx_tag.fixed_slot >= 0 && tx_tag.fixed_slot >= 0 && rx_tag.fixed_slot != tx_tag.fixed_slot);
+    CHECK(backend->registered_file_count() == 2);
+
+    bool got_rx = false;
+    bool got_tx = false;
+    for (int attempt = 0; attempt < 20 && (!got_rx || !got_tx); ++attempt) {
+        const int n = backend->wait(comps, 50);
+        CHECK(n >= 0);
+        for (int i = 0; i < n; ++i) {
+            if (comps[i].tag == &rx_tag && comps[i].kind == nf::detail::IoCompletionKind::recv_done) {
+                CHECK(comps[i].result == static_cast<std::int32_t>(payload.size()));
+                got_rx = true;
+            } else if (comps[i].tag == &tx_tag && comps[i].kind == nf::detail::IoCompletionKind::send_done) {
+                CHECK(comps[i].result == static_cast<std::int32_t>(payload.size()));
+                got_tx = true;
+            }
+        }
+    }
+    CHECK(got_rx && got_tx);
+    CHECK(std::string_view(rx_buf.data(), payload.size()) == payload);
+
+    backend->remove(rx_tag);
+    backend->remove(tx_tag);
+    CHECK(rx_tag.fixed_slot == -1 && tx_tag.fixed_slot == -1);
+    CHECK(backend->registered_file_count() == 0);
+    ::close(sv[0]);
+    ::close(sv[1]);
+
+    if (g_failures == 0) {
+        std::cout << "[PASS] io_uring IORING_REGISTER_FILES + IOSQE_FIXED_FILE roundtrip & slot lifecycle\n";
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1018,6 +1073,7 @@ int main() {
     test_core_affinity_idle_strategy_and_sharded_reactor();
 
     if (nf::io_uring_available()) {
+        test_io_uring_registered_fixed_files();
         run_backend_roundtrip<nf::Inline>(nf::IoBackendKind::io_uring, 1, 50, "io_uring Inline 1-session");
         run_backend_roundtrip<nf::Inline>(nf::IoBackendKind::io_uring, 4, 25, "io_uring Inline 4-session");
         run_backend_roundtrip<nf::Queued>(nf::IoBackendKind::io_uring, 2, 25, "io_uring Queued 2-session");

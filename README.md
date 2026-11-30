@@ -4,7 +4,7 @@
 
 A modern, low-latency C++20 FIX protocol library supporting FIX 4.2, 4.3, 4.4, and FIXT 1.1 / 5.0 SP2. Built for deterministic sub-microsecond hot paths with zero steady-state heap allocations, segmented mmap persistence, and crash recovery.
 
-[User Guide](docs/user-guide.md) · [Architecture](docs/architecture.md) · [Support Matrix](docs/session-support.md) · [Benchmarks](docs/benchmarks.md)
+[User Guide](docs/user-guide.md) · [Architecture](docs/architecture.md) · [Support Matrix](docs/session-support.md) · [Benchmarks](docs/benchmarks.md) · [Roadmap](docs/roadmap.md)
 
 ---
 
@@ -93,16 +93,17 @@ Measured in Release mode (`-O3`, GCC 16.2.1, AMD Ryzen 7 7840HS, Linux 7.2) with
 
 | Benchmark | NimbleFIX (p50 / p99) | Throughput | Heap Allocs |
 | :--- | ---: | ---: | :---: |
-| **Stream Encode** (`NewOrderSingle` + `NoPartyIDs[1]`, 3 party fields) | **110 ns** / **120 ns** | 9.07M msgs/s | 0 |
-| **Strict Parse + Full `FIX44.xml` Validate + Read** (Header + Body + Trailer) | **411 ns** / **421 ns** | 2.44M msgs/s | 0 |
-| **Pre-TCP Acceptor Turnaround** (`SessionDriver` + mmap journal) | **842 ns** / **1.02 µs** | 1.12M ord/s | 0/msg *(8 seg-ckp / 20k)* |
-| **Loopback TCP Ping-Pong RTT** (`DirectInitiator`) | **8.63 µs** / **12.20 µs** | 111k rt/s | 0 |
-| **Loopback TCP Ping-Pong RTT** (`Engine` Acceptor, `busy_poll`) | **9.39 µs** / **13.29 µs** | 96k ord/s | 0 |
-| **Single-Batch 32-Order Burst** (`enqueue_stream` + `sendmsg`, `Burst->Recv`) | **12.56 µs** / **17.05 µs** | 1.44M ord/s | 0 |
-| **Open-Loop Scheduled Bursts** (`DirectSendQueue`, 64k target ord/s, `t_recv - t_sched`) | **15.86 µs** / **24.11 µs** | 64.3k ord/s | 0 |
-| **4-Shard `ShardedEngine` Acceptor** (`io_uring` + `hybrid_backoff`, 16 sessions, 1 port) | **34.77 µs** / **52.17 µs** | **447k ord/s** | 0/msg *(64 seg-ckp / 160k)* |
+| **Stream Encode** (`NewOrderSingle` + `NoPartyIDs[1]`, 3 party fields) | **120 ns** / **150 ns** | 8.38M msgs/s | **0** |
+| **Strict Parse + Full `FIX44.xml` Validate + Read** (Header + Body + Trailer) | **270 ns** / **290 ns** | 3.43M msgs/s | **0** |
+| **Pre-TCP `DirectInitiator` Session Round-Trip** (`send_stream` + `poll_once` + mmap journal) | **641 ns** / **932 ns** | 1.51M rt/s | **0** |
+| **Pre-TCP Acceptor Turnaround** (`SessionDriver` + mmap journal) | **781 ns** / **1.01 µs** | 1.22M ord/s | **0** |
+| **Loopback TCP Ping-Pong RTT** (`DirectInitiator<fix44_pruned>` · Raw TCP = `4.42 µs`) | **5.96 µs** / **8.83 µs** | 164k rt/s | **0** |
+| **Paced Open-Loop `40k ord/s` (`80k msgs/s`)** (`DirectInitiator`, CO-Free `t_sched -> recv`) | **6.83 µs** / **9.92 µs** | 40.0k ord/s | **0** |
+| **Single-Batch 32-Order Burst** (`enqueue_stream` + `sendmsg`, `Burst->Recv`) | **12.56 µs** / **17.05 µs** | 1.44M ord/s | **0** |
+| **`200` Concurrent Active TCP Sessions** (4-Shard `ShardedEngine`, 1 shared port) | **20.92 µs** / **39.63 µs** | 361k ord/s | **0** |
+| **8-Shard Pipelined Gateway** (`ShardedEngine`, 16 sessions, batch=64) | **3.38 µs** / **8.80 µs** *(per ord)* | **3.89M ord/s** (**7.79M msgs/s**) | **0** |
 
-In same-methodology parity tests against QuickFIX 1.16.0 (verified 12-case Header/Trailer/Body validation equivalence gate, identical `FIX44.xml` strict validation, `MaxLatency=120`, and on-disk persistence): **7.8× faster** encode, **5.7× faster** strict parse & validate, **2.4× lower** TCP RTT, and **14.2× lower** 32-order simultaneous burst latency.
+In same-methodology parity tests against QuickFIX 1.16.0 (verified 12-case Header/Trailer/Body validation equivalence gate, identical `FIX44.xml` strict validation, `MaxLatency=120`, and on-disk persistence): **8.6× faster** encode, **7.7–8.2× faster** strict parse & validate, **2.7× lower** TCP RTT, and **14.2× lower** 32-order simultaneous burst latency—with **0** heap allocations across both per-message hot paths and multi-segment journal rotations.
 
 ---
 
@@ -142,9 +143,10 @@ target_link_libraries(my_trader PRIVATE NimbleFIX::nimblefix_core)
 # target_link_libraries(my_trader PRIVATE NimbleFIX::nimblefix_core_tls)
 # target_link_libraries(my_gateway PRIVATE NimbleFIX::nimblefix)
 
-# Optional: compile a custom or multi-file FIX XML dictionary (e.g. FIXT11.xml + FIX50SP2.xml):
+# Optional: compile a custom, multi-file (FIXT11 + FIX50SP2), or log-pruned FIX XML dictionary:
 nimblefix_generate_schema(TARGET my_venue_schema NAMESPACE my::venue
     HEADER venue.hpp XML_FILES "${CMAKE_CURRENT_SOURCE_DIR}/venue.xml")
+# Optional log-driven pruning & Expected-Order optimization: FIX_LOGS "${CMAKE_CURRENT_SOURCE_DIR}/session.log"
 # For FIXT 1.1 + FIX 5.0 SP2: XML_FILES ".../FIXT11.xml" ".../FIX50SP2.xml"
 target_link_libraries(my_trader PRIVATE my_venue_schema)
 ```

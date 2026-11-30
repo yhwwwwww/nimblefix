@@ -126,7 +126,9 @@ using FastValidateFn = Status (*)(std::string_view msg_type,
                                   std::size_t msg_type_offset,
                                   std::span<const FieldView> fields,
                                   ValidationLevel level,
-                                  detail::ParsedFieldIndex* out_index) noexcept;
+                                  detail::ParsedFieldIndex* out_index,
+                                  bool check_session_tags,
+                                  bool ascii_verified) noexcept;
 
 struct SchemaDescriptor {
     std::string_view type{};
@@ -273,15 +275,56 @@ inline constexpr std::size_t max_schema_group_depth = 64;
 }
 
 [[nodiscard]] inline bool parse_unsigned(std::string_view text, std::uint64_t& value) noexcept {
-    if (text.empty()) return false;
-    const auto result = std::from_chars(text.data(), text.data() + text.size(), value);
-    return result.ec == std::errc{} && result.ptr == text.data() + text.size();
+    const std::size_t n = text.size();
+    if (n == 0) return false;
+    if (n == 1U) {
+        const unsigned d = static_cast<unsigned>(
+            static_cast<unsigned char>(text[0]) - static_cast<unsigned char>('0'));
+        if (d > 9U) return false;
+        value = d;
+        return true;
+    }
+    if (n <= 19U) {
+        std::uint64_t acc = 0;
+        for (std::size_t i = 0; i < n; ++i) {
+            const unsigned d = static_cast<unsigned>(
+                static_cast<unsigned char>(text[i]) - static_cast<unsigned char>('0'));
+            if (d > 9U) return false;
+            acc = acc * 10ULL + d;
+        }
+        value = acc;
+        return true;
+    }
+    const auto result = std::from_chars(text.data(), text.data() + n, value);
+    return result.ec == std::errc{} && result.ptr == text.data() + n;
 }
 
 [[nodiscard]] inline bool parse_signed(std::string_view text, std::int64_t& value) noexcept {
-    if (text.empty()) return false;
-    const auto result = std::from_chars(text.data(), text.data() + text.size(), value);
-    return result.ec == std::errc{} && result.ptr == text.data() + text.size();
+    const std::size_t n = text.size();
+    if (n == 0) return false;
+    if (n == 1U) {
+        const unsigned d = static_cast<unsigned>(
+            static_cast<unsigned char>(text[0]) - static_cast<unsigned char>('0'));
+        if (d > 9U) return false;
+        value = static_cast<std::int64_t>(d);
+        return true;
+    }
+    const bool neg = text[0] == '-';
+    const std::size_t start = neg ? 1U : 0U;
+    const std::size_t digits = n - start;
+    if (digits >= 1U && digits <= 18U) {
+        std::uint64_t acc = 0;
+        for (std::size_t i = start; i < n; ++i) {
+            const unsigned d = static_cast<unsigned>(
+                static_cast<unsigned char>(text[i]) - static_cast<unsigned char>('0'));
+            if (d > 9U) return false;
+            acc = acc * 10ULL + d;
+        }
+        value = neg ? -static_cast<std::int64_t>(acc) : static_cast<std::int64_t>(acc);
+        return true;
+    }
+    const auto result = std::from_chars(text.data(), text.data() + n, value);
+    return result.ec == std::errc{} && result.ptr == text.data() + n;
 }
 
 [[nodiscard]] inline bool valid_date(std::string_view value) noexcept {
@@ -438,6 +481,757 @@ struct FastAncestorStack {
         return {ErrorCode::invalid_value, static_cast<int>(len_tag),
             fields[static_cast<std::size_t>(len_idx)].offset};
     }
+    return Status::success();
+}
+
+// ============================================================================
+// Expected-Order + O(1) LUT Single-Pass Compiled Validator Engine
+// ============================================================================
+
+enum class CompiledCheckKind : std::uint8_t {
+    text = 0,
+    char_any = 1,
+    boolean_yn = 2,
+    int64_any = 3,
+    uint64_any = 4,
+    day_of_month = 5,
+    tag_number = 6,
+    decimal = 7,
+    utc_timestamp = 8,
+    utc_date = 9,
+    utc_time = 10,
+    month_year = 11,
+    binary_data = 12,
+    mvs_any = 13,
+    mcv_any = 14,
+    char_ascii_mask = 15,
+    text_ascii_mask = 16,
+    int_ascii_mask = 17,
+    custom_fn = 18,
+    group = 19,
+};
+
+inline constexpr std::uint8_t kCompiledFlagLenTag  = 1u << 0;
+inline constexpr std::uint8_t kCompiledFlagDataTag = 1u << 1;
+inline constexpr std::uint16_t kNoExpectedMember   = 0xFFFFu;
+inline constexpr std::int16_t kCodeUnknown         = -1;
+// Session tag codes: -2 .. -13 (sess_idx = -2 - code, in 0..11)
+//   0:8, 1:9, 2:35, 3:49, 4:56, 5:34, 6:52, 7:43, 8:122, 9:369, 10:1128, 11:10
+inline constexpr std::int16_t kCodeSessionBase     = -2;
+// Non-session Header/Trailer member codes: -100 - env_idx
+inline constexpr std::int16_t kCodeEnvelopeBase    = -100;
+inline constexpr std::size_t kMaxCompiledWords     = 16; // up to 1,024 members per level
+
+struct AsciiEnumMask {
+    std::uint64_t lo{};
+    std::uint64_t hi{};
+
+    [[nodiscard]] constexpr bool test(char ch) const noexcept {
+        const auto uc = static_cast<unsigned char>(ch);
+        if (uc >= 128U) return false;
+        return ((uc < 64U ? lo : hi) & (std::uint64_t{1} << (uc & 63U))) != 0;
+    }
+};
+
+using CompiledCustomCheckFn = Status (*)(
+    const FieldView& f, ValidationLevel level, bool ascii_verified) noexcept;
+
+struct TagCodePair {
+    std::uint32_t tag{};
+    std::int16_t code{};
+};
+
+template <std::size_t LutSize, std::size_t PairCount>
+consteval std::array<std::int16_t, LutSize> build_offset_tag_lut(
+    std::uint32_t base_tag,
+    const std::array<TagCodePair, PairCount>& pairs) noexcept {
+    std::array<std::int16_t, LutSize> lut{};
+    lut.fill(kCodeUnknown);
+    for (std::size_t i = 0; i < PairCount; ++i) {
+        const auto t = pairs[i].tag;
+        if (t >= base_tag && (t - base_tag) < LutSize) {
+            lut[t - base_tag] = pairs[i].code;
+        }
+    }
+    return lut;
+}
+
+struct CompiledTagMap {
+    std::uint32_t base_tag{};
+    std::span<const std::int16_t> lut{};
+    std::span<const TagCodePair> overflow{};
+
+    [[nodiscard]] inline std::int16_t lookup(std::uint32_t tag) const noexcept {
+        const std::uint32_t rel = tag - base_tag;
+        if (rel < lut.size()) [[likely]] {
+            return lut[rel];
+        }
+        if (overflow.empty()) [[likely]] return kCodeUnknown;
+        std::size_t lo = 0;
+        std::size_t hi = overflow.size();
+        while (lo < hi) {
+            const std::size_t mid = lo + ((hi - lo) >> 1U);
+            if (overflow[mid].tag < tag) lo = mid + 1U;
+            else hi = mid;
+        }
+        return (lo < overflow.size() && overflow[lo].tag == tag) ? overflow[lo].code : kCodeUnknown;
+    }
+
+    [[nodiscard]] inline bool contains(std::uint32_t tag) const noexcept {
+        return lookup(tag) != kCodeUnknown;
+    }
+};
+
+struct CompiledMemberRule {
+    std::uint32_t tag{};
+    std::uint16_t next_expected{kNoExpectedMember};
+    std::uint16_t aux_index{};
+    CompiledCheckKind check{CompiledCheckKind::text};
+    std::uint8_t flags{};
+    std::uint16_t ld_slot{};
+};
+
+struct CompiledEnvelopeMember {
+    std::uint32_t tag{};
+    CompiledCheckKind check{CompiledCheckKind::text};
+    bool is_trailer{};
+    bool is_ld_tag{};
+    std::uint16_t aux_index{};
+};
+
+struct CompiledGroupPlan {
+    std::uint32_t count_tag{};
+    std::uint32_t delimiter_tag{};
+    std::uint16_t seen_words{1};
+    bool has_high_required{};
+    std::array<std::uint64_t, 4> req_mask{};
+    std::span<const CompiledMemberRule> members{};
+    CompiledTagMap tag_map{};
+    std::span<const LengthDataPair> ld_pairs{};
+    std::span<const std::uint16_t> required_indices{};
+};
+
+struct CompiledMessagePlan {
+    std::uint32_t msg_index{};
+    std::uint16_t first_expected{kNoExpectedMember};
+    std::uint16_t seen_words{1};
+    bool has_high_required{};
+    std::array<std::uint64_t, 4> req_mask{};
+    std::array<std::uint64_t, 2> env_req_mask{};
+    std::span<const CompiledMemberRule> members{};
+    CompiledTagMap tag_map{};
+    std::span<const LengthDataPair> ld_pairs{};
+    std::span<const std::uint16_t> required_indices{};
+    std::span<const std::uint16_t> required_env_indices{};
+};
+
+struct CompiledSchemaPlan {
+    const SchemaDescriptor* schema_ptr{};
+    std::span<const AsciiEnumMask> ascii_masks{};
+    std::span<const CompiledCustomCheckFn> custom_fns{};
+    std::span<const CompiledGroupPlan> groups{};
+    std::span<const CompiledEnvelopeMember> env_members{};
+    CompiledTagMap header_tags{};
+    CompiledTagMap trailer_tags{};
+    std::span<const LengthDataPair> env_ld_pairs{};
+    std::uint16_t required_session_mask{};
+    std::uint8_t required_session_count{};
+    bool header_has_appl_ver_id{};
+    CompiledCheckKind appl_ver_check{CompiledCheckKind::text};
+    std::uint16_t appl_ver_aux{};
+    std::array<std::uint16_t, 12> required_session_tags{};
+    std::array<std::uint16_t, 12> required_session_bits{};
+};
+
+struct CompiledAncestorStack {
+    struct Entry {
+        const CompiledTagMap* map{};
+        bool non_negative_only{};
+    };
+    Entry entries[max_schema_group_depth + 2];
+    std::size_t count{};
+    const CompiledTagMap* trailer_map{};
+
+    [[nodiscard]] inline bool contains(std::uint32_t tag) const noexcept {
+        for (std::size_t i = count; i > 0; --i) {
+            const auto& e = entries[i - 1U];
+            const auto code = e.map->lookup(tag);
+            if (e.non_negative_only ? (code >= 0) : (code != kCodeUnknown)) return true;
+        }
+        return trailer_map != nullptr && trailer_map->contains(tag);
+    }
+};
+
+[[nodiscard]] inline Status check_compiled_scalar(
+    const CompiledSchemaPlan& sp,
+    CompiledCheckKind kind,
+    std::uint16_t aux,
+    const FieldView& f,
+    ValidationLevel level,
+    bool ascii_verified) noexcept {
+    switch (kind) {
+    case CompiledCheckKind::text:
+        if (ascii_verified || is_valid_text(f.value)) [[likely]] return Status::success();
+        return {ErrorCode::invalid_value, static_cast<int>(f.tag), f.offset};
+    case CompiledCheckKind::char_ascii_mask:
+        if (level == ValidationLevel::strict) [[likely]] {
+            if (f.value.size() == 1U && sp.ascii_masks[aux].test(f.value[0])) [[likely]]
+                return Status::success();
+            return {ErrorCode::invalid_value, static_cast<int>(f.tag), f.offset};
+        }
+        return check_char(f);
+    case CompiledCheckKind::text_ascii_mask:
+        if (level == ValidationLevel::strict) [[likely]] {
+            if (f.value.size() == 1U && sp.ascii_masks[aux].test(f.value[0])) [[likely]]
+                return Status::success();
+            return {ErrorCode::invalid_value, static_cast<int>(f.tag), f.offset};
+        }
+        if (ascii_verified || is_valid_text(f.value)) return Status::success();
+        return {ErrorCode::invalid_value, static_cast<int>(f.tag), f.offset};
+    case CompiledCheckKind::int_ascii_mask:
+        if (level == ValidationLevel::strict) [[likely]] {
+            if (f.value.size() == 1U && sp.ascii_masks[aux].test(f.value[0])) [[likely]]
+                return Status::success();
+            return {ErrorCode::invalid_value, static_cast<int>(f.tag), f.offset};
+        }
+        return check_i64(f);
+    case CompiledCheckKind::decimal:
+        return check_decimal(f);
+    case CompiledCheckKind::utc_timestamp:
+        return check_utc_ts(f);
+    case CompiledCheckKind::int64_any:
+        return check_i64(f);
+    case CompiledCheckKind::uint64_any:
+        return check_u64(f);
+    case CompiledCheckKind::char_any:
+        if (ascii_verified) {
+            return f.value.size() == 1U
+                ? Status::success()
+                : Status{ErrorCode::invalid_value, static_cast<int>(f.tag), f.offset};
+        }
+        return check_char(f);
+    case CompiledCheckKind::boolean_yn:
+        return check_bool(f);
+    case CompiledCheckKind::custom_fn:
+        return sp.custom_fns[aux](f, level, ascii_verified);
+    case CompiledCheckKind::utc_date:
+        return check_date(f);
+    case CompiledCheckKind::utc_time:
+        return check_time(f);
+    case CompiledCheckKind::month_year:
+        return check_month_year(f);
+    case CompiledCheckKind::day_of_month:
+        return check_day_of_month(f);
+    case CompiledCheckKind::tag_number:
+        return check_tag_num(f);
+    case CompiledCheckKind::binary_data:
+        return check_binary(f);
+    case CompiledCheckKind::mvs_any:
+        return check_mvs(f, false);
+    case CompiledCheckKind::mcv_any:
+        return check_mvs(f, true);
+    case CompiledCheckKind::group:
+        return Status::success();
+    }
+    return Status::success();
+}
+
+[[gnu::noinline, gnu::cold]] [[nodiscard]] inline Status check_compiled_env_len_data(
+    std::span<const LengthDataPair> pairs,
+    std::span<const FieldView> fields) noexcept {
+    int pos[64];
+    const std::size_t n = std::min<std::size_t>(pairs.size(), 32U);
+    std::fill_n(pos, n * 2U, -1);
+    for (std::size_t i = 0; i < fields.size(); ++i) {
+        const auto t = fields[i].tag;
+        for (std::size_t p = 0; p < n; ++p) {
+            if (t == pairs[p].length_tag && pos[p * 2U] < 0) pos[p * 2U] = static_cast<int>(i);
+            else if (t == pairs[p].data_tag && pos[p * 2U + 1U] < 0) pos[p * 2U + 1U] = static_cast<int>(i);
+        }
+    }
+    for (std::size_t p = 0; p < n; ++p) {
+        if (const auto st = check_len_data_pair(fields, pairs[p].length_tag, pos[p * 2U], pos[p * 2U + 1U]); !st.ok())
+            return st;
+    }
+    return Status::success();
+}
+
+[[nodiscard]] inline Status validate_compiled_group(
+    const CompiledSchemaPlan& sp,
+    std::size_t group_idx,
+    std::span<const FieldView> fields,
+    std::size_t& cursor,
+    ValidationLevel level,
+    bool ascii_verified,
+    CompiledAncestorStack& ancestors,
+    Status& first_content_err,
+    std::size_t depth,
+    std::size_t* out_count = nullptr) noexcept {
+    if (depth > max_schema_group_depth || cursor >= fields.size()) [[unlikely]]
+        return {ErrorCode::invalid_value, 0, cursor};
+    const auto& gp = sp.groups[group_idx];
+    std::uint64_t count{};
+    if (!parse_unsigned(fields[cursor].value, count) || count > fields.size() - cursor - 1U) [[unlikely]]
+        return {ErrorCode::invalid_value, static_cast<int>(gp.count_tag), fields[cursor].offset};
+    if (out_count != nullptr) *out_count = static_cast<std::size_t>(count);
+    ++cursor;
+
+    const auto gm = gp.members;
+    const std::size_t gm_size = gm.size();
+    const std::size_t seen_words = gp.seen_words;
+
+    for (std::uint64_t entry_i = 0; entry_i < count; ++entry_i) {
+        if (cursor >= fields.size() || fields[cursor].tag != gp.delimiter_tag) [[unlikely]] {
+            return {ErrorCode::invalid_value, static_cast<int>(gp.delimiter_tag),
+                cursor < fields.size() ? fields[cursor].offset : 0};
+        }
+        std::uint64_t seen[kMaxCompiledWords];
+        seen[0] = 1ULL;
+        for (std::size_t w = 1; w < seen_words; ++w) seen[w] = 0ULL;
+
+        Status entry_dup_err{};
+        Status entry_scalar_err{};
+        Status entry_unknown_err{};
+        bool has_ld = false;
+        int ld_pos[64];
+
+        const auto& delim_r = gm[0];
+        if (delim_r.check != CompiledCheckKind::group) [[likely]] {
+            if (level != ValidationLevel::structure) [[likely]] {
+                const auto& f = fields[cursor];
+                if (const auto st = check_compiled_scalar(sp, delim_r.check, delim_r.aux_index, f, level, ascii_verified); !st.ok()) [[unlikely]]
+                    entry_scalar_err = st;
+                if (delim_r.flags != 0 && delim_r.ld_slot < 32U) [[unlikely]] {
+                    std::fill_n(ld_pos, std::min<std::size_t>(gp.ld_pairs.size(), 32U) * 2U, -1);
+                    has_ld = true;
+                    const std::size_t slot = delim_r.ld_slot * 2U + ((delim_r.flags & kCompiledFlagDataTag) != 0 ? 1U : 0U);
+                    ld_pos[slot] = static_cast<int>(cursor);
+                }
+            }
+            ++cursor;
+        } else {
+            if (ancestors.count < max_schema_group_depth + 2U)
+                ancestors.entries[ancestors.count++] = {&gp.tag_map, false};
+            const auto dgst = validate_compiled_group(
+                sp, delim_r.aux_index, fields, cursor, level, ascii_verified, ancestors, entry_scalar_err, depth + 1U, nullptr);
+            if (ancestors.count > 0) --ancestors.count;
+            if (!dgst.ok()) return dgst;
+        }
+
+        std::uint16_t expected_idx = delim_r.next_expected;
+        while (cursor < fields.size()) {
+            const auto& f = fields[cursor];
+            const auto tag = f.tag;
+            if (tag == gp.delimiter_tag) break;
+
+            std::int16_t code = kCodeUnknown;
+            if (expected_idx < gm_size && gm[expected_idx].tag == tag) [[likely]] {
+                code = static_cast<std::int16_t>(expected_idx);
+            } else {
+                code = gp.tag_map.lookup(tag);
+            }
+
+            if (code < 0) {
+                if (tag == 10u || ancestors.contains(tag)) break;
+                if (level == ValidationLevel::strict && entry_unknown_err.ok())
+                    entry_unknown_err = {ErrorCode::invalid_value, static_cast<int>(tag), f.offset};
+                ++cursor;
+                continue;
+            }
+
+            const auto mi = static_cast<std::size_t>(code);
+            const auto& mr = gm[mi];
+            expected_idx = mr.next_expected;
+            const std::uint64_t bit = std::uint64_t{1} << (mi & 63U);
+            auto& word = seen[mi >> 6U];
+
+            if (mr.check != CompiledCheckKind::group) [[likely]] {
+                if (level != ValidationLevel::structure) [[likely]] {
+                    if ((word & bit) != 0) [[unlikely]] {
+                        if (entry_dup_err.ok())
+                            entry_dup_err = {ErrorCode::duplicate_field, static_cast<int>(tag), f.offset};
+                    } else {
+                        word |= bit;
+                        if (entry_scalar_err.ok()) {
+                            if (const auto st = check_compiled_scalar(sp, mr.check, mr.aux_index, f, level, ascii_verified); !st.ok()) [[unlikely]]
+                                entry_scalar_err = st;
+                        }
+                    }
+                    if (mr.flags != 0 && mr.ld_slot < 32U) [[unlikely]] {
+                        if (!has_ld) {
+                            std::fill_n(ld_pos, std::min<std::size_t>(gp.ld_pairs.size(), 32U) * 2U, -1);
+                            has_ld = true;
+                        }
+                        const std::size_t slot = mr.ld_slot * 2U + ((mr.flags & kCompiledFlagDataTag) != 0 ? 1U : 0U);
+                        if (ld_pos[slot] < 0) ld_pos[slot] = static_cast<int>(cursor);
+                    }
+                }
+                ++cursor;
+            } else {
+                if (level != ValidationLevel::structure) {
+                    if ((word & bit) != 0) [[unlikely]] {
+                        if (entry_dup_err.ok())
+                            entry_dup_err = {ErrorCode::duplicate_field, static_cast<int>(tag), f.offset};
+                    } else {
+                        word |= bit;
+                    }
+                }
+                if (ancestors.count < max_schema_group_depth + 2U)
+                    ancestors.entries[ancestors.count++] = {&gp.tag_map, false};
+                const auto gst = validate_compiled_group(
+                    sp, mr.aux_index, fields, cursor, level, ascii_verified, ancestors, entry_scalar_err, depth + 1U, nullptr);
+                if (ancestors.count > 0) --ancestors.count;
+                if (!gst.ok()) return gst;
+            }
+        }
+
+        if (level != ValidationLevel::structure && first_content_err.ok()) [[likely]] {
+            if (!entry_dup_err.ok()) [[unlikely]] {
+                first_content_err = entry_dup_err;
+            } else if (!entry_scalar_err.ok()) [[unlikely]] {
+                first_content_err = entry_scalar_err;
+            } else {
+                if (has_ld) [[unlikely]] {
+                    const std::size_t n_ld = std::min<std::size_t>(gp.ld_pairs.size(), 32U);
+                    for (std::size_t p = 0; p < n_ld && first_content_err.ok(); ++p) {
+                        if (const auto ldst = check_len_data_pair(
+                                fields, gp.ld_pairs[p].length_tag, ld_pos[p * 2U], ld_pos[p * 2U + 1U]); !ldst.ok())
+                            first_content_err = ldst;
+                    }
+                }
+                if (first_content_err.ok()) {
+                    const std::uint64_t miss0 = (seen[0] & gp.req_mask[0]) ^ gp.req_mask[0];
+                    const std::uint64_t miss1 = seen_words > 1 ? ((seen[1] & gp.req_mask[1]) ^ gp.req_mask[1]) : 0ULL;
+                    const std::uint64_t miss2 = seen_words > 2 ? ((seen[2] & gp.req_mask[2]) ^ gp.req_mask[2]) : 0ULL;
+                    const std::uint64_t miss3 = seen_words > 3 ? ((seen[3] & gp.req_mask[3]) ^ gp.req_mask[3]) : 0ULL;
+                    if ((miss0 | miss1 | miss2 | miss3) != 0ULL || gp.has_high_required) [[unlikely]] {
+                        for (const std::uint16_t ri : gp.required_indices) {
+                            if ((seen[ri >> 6U] & (std::uint64_t{1} << (ri & 63U))) == 0) {
+                                first_content_err = {ErrorCode::required_field_missing, static_cast<int>(gm[ri].tag)};
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (first_content_err.ok() && !entry_unknown_err.ok()) [[unlikely]]
+                    first_content_err = entry_unknown_err;
+            }
+        }
+    }
+    return Status::success();
+}
+
+[[gnu::noinline, gnu::cold]] inline void handle_compiled_session_tag(
+    const CompiledSchemaPlan& sp,
+    int sess_idx,
+    const FieldView& f,
+    ValidationLevel level,
+    bool ascii_verified,
+    std::uint16_t& sess_seen,
+    Status& first_sess_dup_err,
+    Status& first_sess_content_err,
+    Status& first_sess_unknown_err) noexcept {
+    const auto bit = static_cast<std::uint16_t>(1u << sess_idx);
+    switch (sess_idx) {
+    case 0: // 8
+    case 2: // 35
+    case 3: // 49
+    case 4: // 56
+    case 11: // 10
+        if (first_sess_content_err.ok() && !ascii_verified && !is_valid_text(f.value))
+            first_sess_content_err = {ErrorCode::invalid_value, static_cast<int>(f.tag), f.offset};
+        break;
+    case 1: // 9
+    case 9: { // 369
+        std::uint64_t parsed{};
+        if (first_sess_content_err.ok() && !parse_unsigned(f.value, parsed))
+            first_sess_content_err = {ErrorCode::invalid_value, static_cast<int>(f.tag), f.offset};
+        break;
+    }
+    case 5: { // 34
+        std::uint64_t parsed{};
+        if (first_sess_content_err.ok() && (!parse_unsigned(f.value, parsed) || parsed == 0))
+            first_sess_content_err = {ErrorCode::invalid_value, tag::msg_seq_num, f.offset};
+        break;
+    }
+    case 6: // 52
+    case 8: // 122
+        if (first_sess_content_err.ok() && !is_valid_utc_timestamp(f.value))
+            first_sess_content_err = {ErrorCode::invalid_timestamp, static_cast<int>(f.tag), f.offset};
+        break;
+    case 7: // 43
+        if (first_sess_content_err.ok() && f.value != "Y" && f.value != "N")
+            first_sess_content_err = {ErrorCode::invalid_value, tag::poss_dup_flag, f.offset};
+        break;
+    case 10: // 1128
+        if (!sp.header_has_appl_ver_id) {
+            if (level == ValidationLevel::strict && first_sess_unknown_err.ok())
+                first_sess_unknown_err = {ErrorCode::invalid_value, tag::appl_ver_id, f.offset};
+            return;
+        }
+        if (first_sess_content_err.ok()) {
+            if (const auto st = check_compiled_scalar(sp, sp.appl_ver_check, sp.appl_ver_aux, f, level, ascii_verified); !st.ok())
+                first_sess_content_err = st;
+        }
+        break;
+    default:
+        return;
+    }
+    if ((sess_seen & bit) != 0) {
+        if (first_sess_dup_err.ok())
+            first_sess_dup_err = {ErrorCode::duplicate_field, static_cast<int>(f.tag), f.offset};
+    }
+    sess_seen |= bit;
+}
+
+[[nodiscard]] inline Status validate_compiled_message(
+    const CompiledSchemaPlan& sp,
+    const CompiledMessagePlan& mp,
+    std::span<const FieldView> fields,
+    ValidationLevel level,
+    detail::ParsedFieldIndex* out_index,
+    bool check_session_tags,
+    bool ascii_verified) noexcept {
+    if (out_index != nullptr) {
+        if (fields.size() < 0xFFFFu) out_index->begin(sp.schema_ptr, mp.msg_index);
+        else { out_index->invalidate(); out_index = nullptr; }
+    }
+    auto fail_ret = [&](Status st) noexcept -> Status {
+        if (out_index != nullptr) out_index->invalidate();
+        return st;
+    };
+
+    const std::size_t seen_words = mp.seen_words;
+    std::uint64_t seen[kMaxCompiledWords];
+    for (std::size_t w = 0; w < seen_words; ++w) seen[w] = 0ULL;
+    std::uint64_t env_seen[2]{0ULL, 0ULL};
+
+    std::uint8_t section = 0;
+    Status first_content_err{};
+    Status first_order_err{};
+    Status first_unknown_err{};
+    bool has_ld = false;
+    bool has_env_ld = false;
+    int ld_pos[64];
+
+    std::size_t cursor = 0;
+    std::size_t end_cursor = fields.size();
+    std::uint16_t sess_seen = 0;
+    Status first_sess_dup_err{};
+    Status first_sess_content_err{};
+    Status first_sess_unknown_err{};
+    bool defer_trailing_checksum = false;
+
+    if (end_cursor >= 8U &&
+        fields[0].tag == 8u && fields[1].tag == 9u && fields[2].tag == 35u &&
+        fields[3].tag == 49u && fields[4].tag == 56u && fields[5].tag == 34u &&
+        fields[6].tag == 52u && fields[end_cursor - 1U].tag == 10u) [[likely]] {
+        if (check_session_tags) {
+            sess_seen = 0x007Fu;
+            if (!ascii_verified) [[unlikely]] {
+                if (!is_valid_text(fields[0].value))
+                    first_sess_content_err = {ErrorCode::invalid_value, tag::begin_string, fields[0].offset};
+                std::uint64_t bl{};
+                if (first_sess_content_err.ok() && !parse_unsigned(fields[1].value, bl))
+                    first_sess_content_err = {ErrorCode::invalid_value, tag::body_length, fields[1].offset};
+                if (first_sess_content_err.ok() && !is_valid_text(fields[2].value))
+                    first_sess_content_err = {ErrorCode::invalid_value, tag::msg_type, fields[2].offset};
+                if (first_sess_content_err.ok() && !is_valid_text(fields[3].value))
+                    first_sess_content_err = {ErrorCode::invalid_value, tag::sender_comp_id, fields[3].offset};
+                if (first_sess_content_err.ok() && !is_valid_text(fields[4].value))
+                    first_sess_content_err = {ErrorCode::invalid_value, tag::target_comp_id, fields[4].offset};
+            }
+            std::uint64_t seq{};
+            if (first_sess_content_err.ok() && (!parse_unsigned(fields[5].value, seq) || seq == 0)) [[unlikely]]
+                first_sess_content_err = {ErrorCode::invalid_value, tag::msg_seq_num, fields[5].offset};
+            if (first_sess_content_err.ok() && !is_valid_utc_timestamp(fields[6].value)) [[unlikely]]
+                first_sess_content_err = {ErrorCode::invalid_timestamp, tag::sending_time, fields[6].offset};
+        }
+        cursor = 7U;
+        end_cursor -= 1U;
+        defer_trailing_checksum = true;
+    }
+
+    const auto mm = mp.members;
+    const std::size_t mm_size = mm.size();
+    std::uint16_t expected_idx = mp.first_expected;
+    CompiledAncestorStack ancestors{};
+    ancestors.trailer_map = sp.trailer_tags.lut.empty() && sp.trailer_tags.overflow.empty()
+        ? nullptr : &sp.trailer_tags;
+
+    while (cursor < end_cursor) {
+        const auto& f = fields[cursor];
+        const auto tag = f.tag;
+
+        std::int16_t code = kCodeUnknown;
+        if (expected_idx < mm_size && mm[expected_idx].tag == tag) [[likely]] {
+            code = static_cast<std::int16_t>(expected_idx);
+        } else {
+            code = mp.tag_map.lookup(tag);
+        }
+
+        if (code >= 0) [[likely]] {
+            if (section == 2u) [[unlikely]] {
+                if (level == ValidationLevel::strict && first_order_err.ok())
+                    first_order_err = {ErrorCode::invalid_value, static_cast<int>(tag), f.offset};
+            } else {
+                section = 1u;
+            }
+            const auto mi = static_cast<std::size_t>(code);
+            const std::uint64_t bit = std::uint64_t{1} << (mi & 63U);
+            auto& word = seen[mi >> 6U];
+            if ((word & bit) != 0) [[unlikely]]
+                return fail_ret({ErrorCode::duplicate_field, static_cast<int>(tag), f.offset});
+            word |= bit;
+
+            const auto& mr = mm[mi];
+            expected_idx = mr.next_expected;
+            if (mr.check != CompiledCheckKind::group) [[likely]] {
+                if (out_index != nullptr) out_index->record(static_cast<std::uint32_t>(mi), cursor);
+                if (!(mr.check == CompiledCheckKind::text && ascii_verified) && first_content_err.ok()) {
+                    if (const auto st = check_compiled_scalar(sp, mr.check, mr.aux_index, f, level, ascii_verified); !st.ok()) [[unlikely]]
+                        first_content_err = st;
+                }
+                if (mr.flags != 0 && mr.ld_slot < 32U) [[unlikely]] {
+                    if (!has_ld) {
+                        std::fill_n(ld_pos, std::min<std::size_t>(mp.ld_pairs.size(), 32U) * 2U, -1);
+                        has_ld = true;
+                    }
+                    const std::size_t slot = mr.ld_slot * 2U + ((mr.flags & kCompiledFlagDataTag) != 0 ? 1U : 0U);
+                    ld_pos[slot] = static_cast<int>(cursor);
+                }
+                ++cursor;
+            } else {
+                const std::size_t g_start = cursor;
+                std::size_t g_cnt = 0;
+                ancestors.entries[ancestors.count++] = {&mp.tag_map, true};
+                const auto gst = validate_compiled_group(
+                    sp, mr.aux_index, fields, cursor, level, ascii_verified, ancestors, first_content_err, 1U, &g_cnt);
+                --ancestors.count;
+                if (!gst.ok()) return fail_ret(gst);
+                if (out_index != nullptr)
+                    out_index->record(static_cast<std::uint32_t>(mi), g_start, cursor, g_cnt);
+            }
+            continue;
+        }
+
+        if (code <= kCodeSessionBase && code >= kCodeSessionBase - 11) {
+            const int sess_idx = static_cast<int>(kCodeSessionBase - code);
+            if (sess_idx == 11) {
+                section = 2u;
+            } else if (section != 0u) [[unlikely]] {
+                if (level == ValidationLevel::strict && first_order_err.ok())
+                    first_order_err = {ErrorCode::invalid_value, static_cast<int>(tag), f.offset};
+            }
+            if (check_session_tags) {
+                handle_compiled_session_tag(sp, sess_idx, f, level, ascii_verified,
+                    sess_seen, first_sess_dup_err, first_sess_content_err, first_sess_unknown_err);
+            }
+            ++cursor;
+            continue;
+        }
+
+        if (code <= kCodeEnvelopeBase) {
+            const auto env_idx = static_cast<std::size_t>(kCodeEnvelopeBase - code);
+            const auto& em = sp.env_members[env_idx];
+            if (em.is_trailer) {
+                section = 2u;
+            } else if (section != 0u) [[unlikely]] {
+                if (level == ValidationLevel::strict && first_order_err.ok())
+                    first_order_err = {ErrorCode::invalid_value, static_cast<int>(tag), f.offset};
+            }
+            const std::uint64_t ebit = std::uint64_t{1} << (env_idx & 63U);
+            auto& eword = env_seen[env_idx >> 6U];
+            if ((eword & ebit) != 0) [[unlikely]]
+                return fail_ret({ErrorCode::duplicate_field, static_cast<int>(tag), f.offset});
+            eword |= ebit;
+
+            if (em.check != CompiledCheckKind::group) {
+                if (first_content_err.ok()) {
+                    if (const auto st = check_compiled_scalar(sp, em.check, em.aux_index, f, level, ascii_verified); !st.ok())
+                        first_content_err = st;
+                }
+                if (em.is_ld_tag) has_env_ld = true;
+                ++cursor;
+            } else {
+                const CompiledTagMap* env_map = em.is_trailer ? &sp.trailer_tags : &sp.header_tags;
+                ancestors.entries[ancestors.count++] = {env_map, false};
+                const auto est = validate_compiled_group(
+                    sp, em.aux_index, fields, cursor, level, ascii_verified, ancestors, first_content_err, 1U, nullptr);
+                --ancestors.count;
+                if (!est.ok()) return fail_ret(est);
+            }
+            continue;
+        }
+
+        if (level == ValidationLevel::strict && first_unknown_err.ok())
+            first_unknown_err = {ErrorCode::invalid_value, static_cast<int>(tag), f.offset};
+        ++cursor;
+    }
+
+    if (defer_trailing_checksum && check_session_tags) {
+        const auto& csum_f = fields[end_cursor];
+        if (first_sess_content_err.ok() && !ascii_verified && !is_valid_text(csum_f.value)) [[unlikely]]
+            first_sess_content_err = {ErrorCode::invalid_value, tag::check_sum, csum_f.offset};
+        constexpr std::uint16_t kBit10 = static_cast<std::uint16_t>(1u << 11);
+        if ((sess_seen & kBit10) != 0) [[unlikely]] {
+            if (first_sess_dup_err.ok())
+                first_sess_dup_err = {ErrorCode::duplicate_field, tag::check_sum, csum_f.offset};
+        }
+        sess_seen |= kBit10;
+    }
+
+    if (!first_content_err.ok()) [[unlikely]] return fail_ret(first_content_err);
+    if (has_ld) [[unlikely]] {
+        const std::size_t n_ld = std::min<std::size_t>(mp.ld_pairs.size(), 32U);
+        for (std::size_t p = 0; p < n_ld; ++p) {
+            if (const auto ldst = check_len_data_pair(
+                    fields, mp.ld_pairs[p].length_tag, ld_pos[p * 2U], ld_pos[p * 2U + 1U]); !ldst.ok())
+                return fail_ret(ldst);
+        }
+    }
+    if (has_env_ld) [[unlikely]] {
+        if (const auto eldst = check_compiled_env_len_data(sp.env_ld_pairs, fields); !eldst.ok())
+            return fail_ret(eldst);
+    }
+    if (!first_order_err.ok()) [[unlikely]] return fail_ret(first_order_err);
+
+    if (level != ValidationLevel::structure) [[likely]] {
+        const std::uint64_t miss0 = (seen[0] & mp.req_mask[0]) ^ mp.req_mask[0];
+        const std::uint64_t miss1 = seen_words > 1 ? ((seen[1] & mp.req_mask[1]) ^ mp.req_mask[1]) : 0ULL;
+        const std::uint64_t miss2 = seen_words > 2 ? ((seen[2] & mp.req_mask[2]) ^ mp.req_mask[2]) : 0ULL;
+        const std::uint64_t miss3 = seen_words > 3 ? ((seen[3] & mp.req_mask[3]) ^ mp.req_mask[3]) : 0ULL;
+        if ((miss0 | miss1 | miss2 | miss3) != 0ULL || mp.has_high_required) [[unlikely]] {
+            for (const std::uint16_t ri : mp.required_indices) {
+                if ((seen[ri >> 6U] & (std::uint64_t{1} << (ri & 63U))) == 0)
+                    return fail_ret({ErrorCode::required_field_missing, static_cast<int>(mm[ri].tag)});
+            }
+        }
+        const std::uint64_t emiss0 = (env_seen[0] & mp.env_req_mask[0]) ^ mp.env_req_mask[0];
+        const std::uint64_t emiss1 = (env_seen[1] & mp.env_req_mask[1]) ^ mp.env_req_mask[1];
+        if ((emiss0 | emiss1) != 0ULL) [[unlikely]] {
+            for (const std::uint16_t eri : mp.required_env_indices) {
+                if ((env_seen[eri >> 6U] & (std::uint64_t{1} << (eri & 63U))) == 0)
+                    return fail_ret({ErrorCode::required_field_missing, static_cast<int>(sp.env_members[eri].tag)});
+            }
+        }
+    }
+
+    if (!first_unknown_err.ok()) [[unlikely]] return fail_ret(first_unknown_err);
+
+    if (check_session_tags) {
+        if (!first_sess_dup_err.ok()) [[unlikely]] return fail_ret(first_sess_dup_err);
+        if (!first_sess_content_err.ok()) [[unlikely]] return fail_ret(first_sess_content_err);
+        if (level != ValidationLevel::structure &&
+            (sess_seen & sp.required_session_mask) != sp.required_session_mask) [[unlikely]] {
+            for (std::uint8_t i = 0; i < sp.required_session_count; ++i) {
+                if ((sess_seen & sp.required_session_bits[i]) == 0)
+                    return fail_ret({ErrorCode::required_field_missing, static_cast<int>(sp.required_session_tags[i])});
+            }
+        }
+        if (!first_sess_unknown_err.ok()) [[unlikely]] return fail_ret(first_sess_unknown_err);
+    }
+
     return Status::success();
 }
 
@@ -1462,9 +2256,12 @@ namespace detail {
     std::span<const FieldView> fields, ValidationLevel level = ValidationLevel::strict,
     detail::ParsedFieldIndex* out_index = nullptr,
     UnexpectedFieldPolicy unexpected_policy = UnexpectedFieldPolicy::reject,
-    std::uint64_t* unexpected_count = nullptr) noexcept {
+    std::uint64_t* unexpected_count = nullptr,
+    bool ascii_verified = false,
+    bool check_session_tags = false) noexcept {
     if (schema.fast_validate != nullptr) [[likely]] {
-        const auto fast = schema.fast_validate(msg_type, msg_type_offset, fields, level, out_index);
+        const auto fast = schema.fast_validate(
+            msg_type, msg_type_offset, fields, level, out_index, check_session_tags, ascii_verified);
         if (fast.ok() || unexpected_policy == UnexpectedFieldPolicy::reject ||
             fast.code != ErrorCode::invalid_value) [[likely]] {
             return fast;
@@ -1479,24 +2276,30 @@ namespace detail {
     UnexpectedFieldPolicy unexpected_policy = UnexpectedFieldPolicy::reject,
     std::uint64_t* unexpected_count = nullptr) noexcept {
     const auto fields = message.fields();
+    const bool fused_session = (schema.fast_validate != nullptr &&
+                                unexpected_policy == UnexpectedFieldPolicy::reject);
     Status st{};
-    if (fields.size() >= 3 && fields[2].tag == tag::msg_type) {
+    if (fields.size() >= 3 && fields[2].tag == tag::msg_type) [[likely]] {
         st = validate_schema_message_for_type(schema, fields[2].value, fields[2].offset,
-            fields, level, message.parsed_index(), unexpected_policy, unexpected_count);
+            fields, level, message.parsed_index(), unexpected_policy, unexpected_count,
+            message.ascii_verified(), fused_session);
     } else {
         const auto msg_type = message.find_unique(tag::msg_type);
         if (!msg_type.ok()) return msg_type.status();
         st = validate_schema_message_for_type(schema, msg_type.value().value, msg_type.value().offset,
-            fields, level, message.parsed_index(), unexpected_policy, unexpected_count);
+            fields, level, message.parsed_index(), unexpected_policy, unexpected_count,
+            message.ascii_verified(), fused_session);
     }
     if (!st.ok()) return st;
-    if (const auto* header = detail::find_header_component(schema); header != nullptr) {
-        const auto hst = detail::validate_header_session_tags(
-            schema, *header, detail::find_trailer_component(schema), fields, level,
-            unexpected_policy, unexpected_count);
-        if (!hst.ok()) {
-            if (message.parsed_index() != nullptr) message.parsed_index()->invalidate();
-            return hst;
+    if (!fused_session) {
+        if (const auto* header = detail::find_header_component(schema); header != nullptr) {
+            const auto hst = detail::validate_header_session_tags(
+                schema, *header, detail::find_trailer_component(schema), fields, level,
+                unexpected_policy, unexpected_count);
+            if (!hst.ok()) {
+                if (message.parsed_index() != nullptr) message.parsed_index()->invalidate();
+                return hst;
+            }
         }
     }
     return Status::success();
@@ -1593,17 +2396,22 @@ private:
 
     [[nodiscard]] static Result<GroupView<Schema>> from_indexed(const SchemaDescriptor& schema,
         const MessageDescriptor& parent_msg, const GroupDescriptor& descriptor,
-        std::span<const FieldView> fields, std::size_t count_index, std::size_t group_end) noexcept {
-        std::uint64_t count{};
-        if (count_index >= fields.size() || !detail::parse_unsigned(fields[count_index].value, count) ||
-            count > fields.size() - count_index - 1) {
-            return Status{ErrorCode::invalid_value, static_cast<int>(descriptor.count_tag),
-                count_index < fields.size() ? fields[count_index].offset : 0};
+        std::span<const FieldView> fields, std::size_t count_index, std::size_t group_end,
+        std::uint16_t preparsed_count = 0) noexcept {
+        std::uint64_t count = preparsed_count;
+        if (count == 0) {
+            if (count_index >= fields.size() || !detail::parse_unsigned(fields[count_index].value, count) ||
+                count > fields.size() - count_index - 1) {
+                return Status{ErrorCode::invalid_value, static_cast<int>(descriptor.count_tag),
+                    count_index < fields.size() ? fields[count_index].offset : 0};
+            }
         }
         detail::AncestorStack ancestors;
-        ancestors.trailer = detail::find_trailer_component(schema);
-        ancestors.levels[0] = detail::MemberLevel{parent_msg.members, parent_msg.members_by_tag};
-        ancestors.count = 1;
+        if (count != 1 || group_end <= count_index + 1 || !descriptor.group_count_tags.empty()) {
+            ancestors.trailer = detail::find_trailer_component(schema);
+            ancestors.levels[0] = detail::MemberLevel{parent_msg.members, parent_msg.members_by_tag};
+            ancestors.count = 1;
+        }
         return GroupView{schema, descriptor, ancestors, fields, count_index,
             static_cast<std::size_t>(count), group_end};
     }
@@ -1633,9 +2441,15 @@ public:
     [[nodiscard]] Result<FieldValueType<Schema, Tag>> get() const noexcept {
         if (!status_.ok()) return status_;
         using Value = FieldValueType<Schema, Tag>;
-        if (descriptor_->has_group_index && descriptor_->group_count_tags.empty()) {
+        if (descriptor_->has_group_index) {
+            const std::uint64_t bloom = descriptor_->group_count_tag_bloom;
             const FieldView* found = nullptr;
+            bool maybe_nested = false;
             for (const auto& f : fields_) {
+                if (bloom != 0 && (bloom & (std::uint64_t{1} << (f.tag & 63U))) != 0 && f.tag != Tag) {
+                    maybe_nested = true;
+                    break;
+                }
                 if (f.tag == Tag) {
                     if (found != nullptr) {
                         return Status{ErrorCode::duplicate_field, static_cast<int>(Tag), f.offset};
@@ -1643,8 +2457,10 @@ public:
                     found = &f;
                 }
             }
-            if (found == nullptr) return Status{ErrorCode::missing_field, static_cast<int>(Tag)};
-            return detail::parse_field_value<Value>(found->value, Tag);
+            if (!maybe_nested) {
+                if (found == nullptr) return Status{ErrorCode::missing_field, static_cast<int>(Tag)};
+                return detail::parse_field_value<Value>(found->value, Tag);
+            }
         }
         const auto lookup = detail::find_level_field(*schema_, descriptor_->members, fields_, Tag,
             descriptor_->members_by_tag, &ancestors_, nullptr,
@@ -1761,7 +2577,8 @@ protected:
                 const auto g_idx = descriptor_->members[MemberIdx].group_index;
                 return GroupView<Schema>::from_indexed(desc, *descriptor_, desc.groups[g_idx],
                     flat_.fields(), static_cast<std::size_t>(wire_idx),
-                    static_cast<std::size_t>(idx->group_end[MemberIdx]));
+                    static_cast<std::size_t>(idx->group_end[MemberIdx]),
+                    idx->group_count[MemberIdx]);
             }
         }
         return group<CountTag>();

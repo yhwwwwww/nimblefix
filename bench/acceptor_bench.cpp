@@ -177,7 +177,8 @@ bool run_pre_tcp_acceptor(std::size_t warmup, std::size_t samples, LatencyStats&
         if (fields.size() >= 3 && fields[2].tag == 35) {
             return nf::validate_schema_message_for_type(
                 fix::Schema::descriptor(), fields[2].value, fields[2].offset, fields,
-                nf::ValidationLevel::strict, msg.parsed_index());
+                nf::ValidationLevel::strict, msg.parsed_index(),
+                nf::UnexpectedFieldPolicy::reject, nullptr, msg.ascii_verified());
         }
         return nf::validate_schema_message(fix::Schema::descriptor(), msg, nf::ValidationLevel::strict);
     };

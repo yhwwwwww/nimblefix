@@ -82,6 +82,8 @@ struct DirectInitiatorConfig {
     UnexpectedFieldPolicy unexpected_field_policy{UnexpectedFieldPolicy::reject};
     // Optional local source IP/port binding & low-latency socket tuning.
     SocketOptions socket_options{};
+    // Optional background thread for journal checkpoint/segment maintenance syscalls.
+    bool journal_async_maintenance{false};
 };
 
 // Default no-op handler for tests or send-only initiators.
@@ -171,9 +173,7 @@ inline void direct_secure_clear(std::string& text) noexcept {
 }
 
 [[nodiscard]] inline bool direct_parse_u64(std::string_view text, std::uint64_t& value) noexcept {
-    if (text.empty()) return false;
-    const auto r = std::from_chars(text.data(), text.data() + text.size(), value);
-    return r.ec == std::errc{} && r.ptr == text.data() + text.size();
+    return parse_unsigned(text, value);
 }
 
 [[nodiscard]] inline bool direct_is_admin(std::string_view t) noexcept {
@@ -181,27 +181,8 @@ inline void direct_secure_clear(std::string& text) noexcept {
 }
 
 [[nodiscard]] inline bool direct_parse_utc_ms(std::string_view value, std::int64_t& millis) noexcept {
-    if (!is_valid_utc_timestamp(value)) return false;
-    auto num = [&value](std::size_t at, std::size_t count) noexcept {
-        unsigned r = 0;
-        for (std::size_t i = 0; i < count; ++i) r = r * 10U + static_cast<unsigned>(value[at + i] - '0');
-        return r;
-    };
-    using namespace std::chrono;
-    const year_month_day d{year{static_cast<int>(num(0, 4))}, month{num(4, 2)}, day{num(6, 2)}};
-    if (!d.ok()) return false;
-    const auto sec = std::min(num(15, 2), 59U);
-    const auto whole = duration_cast<milliseconds>(
-        sys_days{d}.time_since_epoch() + hours{num(9, 2)} + minutes{num(12, 2)} + seconds{sec}).count();
-    unsigned frac = 0;
-    const auto frac_digits = value.size() > 17 ? value.size() - 18 : 0;
-    if (frac_digits != 0) {
-        const auto digits = std::min<std::size_t>(frac_digits, 3);
-        frac = num(18, digits);
-        for (std::size_t i = digits; i < 3; ++i) frac *= 10U;
-    }
-    millis = whole + static_cast<std::int64_t>(frac);
-    return true;
+    UtcDayCache cache{};
+    return cache.parse_utc_ms(value, millis);
 }
 
 template <class Schema>
@@ -222,7 +203,7 @@ template <class Schema>
         if (!known_msg_type.empty()) {
             return validate_schema_message_for_type(Schema::descriptor(), known_msg_type,
                 msg_type_offset, message.fields(), ValidationLevel::strict,
-                message.parsed_index(), policy, unexpected_count);
+                message.parsed_index(), policy, unexpected_count, message.ascii_verified());
         }
         return validate_schema_message(Schema::descriptor(), message,
             ValidationLevel::strict, policy, unexpected_count);
@@ -308,14 +289,66 @@ struct DirectInboundTags {
     std::uint32_t dup_tag{};
 };
 
+inline constexpr std::array<std::uint64_t, 4> make_inbound_session_tag_mask() noexcept {
+    std::array<std::uint64_t, 4> mask{};
+    constexpr std::array<std::uint32_t, 17> tags{{
+        tag::begin_seq_no, tag::begin_string, tag::end_seq_no, tag::msg_seq_num,
+        tag::msg_type, tag::new_seq_no, tag::poss_dup_flag, tag::sender_comp_id,
+        tag::sending_time, tag::target_comp_id, tag::text, tag::encrypt_method,
+        tag::heart_bt_int, tag::test_req_id, tag::orig_sending_time,
+        tag::gap_fill_flag, tag::reset_seq_num_flag
+    }};
+    for (const std::uint32_t t : tags) {
+        mask[t >> 6U] |= (1ULL << (t & 63U));
+    }
+    return mask;
+}
+inline constexpr auto kDirectInboundTagMask = make_inbound_session_tag_mask();
+
 [[nodiscard]] inline DirectInboundTags direct_extract_tags(const FlatMessageView& msg) noexcept {
     DirectInboundTags t{};
     auto put = [&](const FieldView*& slot, const FieldView& f) noexcept {
-        if (slot != nullptr && t.dup_tag == 0) t.dup_tag = f.tag;
+        if (slot != nullptr && t.dup_tag == 0) [[unlikely]] t.dup_tag = f.tag;
         else if (slot == nullptr) slot = &f;
     };
-    for (const auto& f : msg.fields()) {
-        switch (f.tag) {
+    const auto fields = msg.fields();
+    std::size_t idx = 0;
+    std::size_t end = fields.size();
+    if (end >= 8 && fields[0].tag == tag::begin_string &&
+        fields[1].tag == tag::body_length && fields[2].tag == tag::msg_type &&
+        fields[end - 1].tag == tag::check_sum) [[likely]] {
+        t.begin = &fields[0];
+        t.msg_type = &fields[2];
+        idx = 3;
+        --end;
+        if (fields[3].tag == tag::sender_comp_id && fields[4].tag == tag::target_comp_id &&
+            fields[5].tag == tag::msg_seq_num && fields[6].tag == tag::sending_time) [[likely]] {
+            t.sender = &fields[3];
+            t.target = &fields[4];
+            t.seq = &fields[5];
+            t.sending_time = &fields[6];
+            idx = 7;
+        } else if (fields[3].tag == tag::msg_seq_num && fields[4].tag == tag::sender_comp_id &&
+                   fields[5].tag == tag::sending_time && fields[6].tag == tag::target_comp_id) {
+            t.seq = &fields[3];
+            t.sender = &fields[4];
+            t.sending_time = &fields[5];
+            t.target = &fields[6];
+            idx = 7;
+        }
+    }
+    for (; idx < end; ++idx) {
+        const auto& f = fields[idx];
+        const std::uint32_t tag = f.tag;
+        if (tag >= 256U) {
+            if (tag == tag::last_msg_seq_num_processed) [[unlikely]] put(t.peer_ack, f);
+            else if (tag == tag::default_appl_ver_id) [[unlikely]] put(t.appl_ver, f);
+            continue;
+        }
+        if (((kDirectInboundTagMask[tag >> 6U] >> (tag & 63U)) & 1ULL) == 0ULL) [[likely]] {
+            continue;
+        }
+        switch (tag) {
         case tag::begin_string: put(t.begin, f); break;
         case tag::msg_type: put(t.msg_type, f); break;
         case tag::msg_seq_num: put(t.seq, f); break;
@@ -325,7 +358,6 @@ struct DirectInboundTags {
         case tag::poss_dup_flag: put(t.poss_dup, f); break;
         case tag::orig_sending_time: put(t.orig_time, f); break;
         case tag::test_req_id: put(t.test_id, f); break;
-        case tag::last_msg_seq_num_processed: put(t.peer_ack, f); break;
         case tag::begin_seq_no: put(t.begin_seq, f); break;
         case tag::end_seq_no: put(t.end_seq, f); break;
         case tag::new_seq_no: put(t.new_seq, f); break;
@@ -333,7 +365,6 @@ struct DirectInboundTags {
         case tag::encrypt_method: put(t.encrypt, f); break;
         case tag::heart_bt_int: put(t.hb_int, f); break;
         case tag::reset_seq_num_flag: put(t.reset_flag, f); break;
-        case tag::default_appl_ver_id: put(t.appl_ver, f); break;
         case tag::text: put(t.text, f); break;
         default: break;
         }
@@ -425,6 +456,7 @@ public:
         jcfg.segment_bytes = config.journal_segment_bytes;
         jcfg.max_segments = config.journal_max_segments;
         jcfg.max_readers = 0; // Zero hot-path reader registry overhead.
+        jcfg.async_maintenance = config.journal_async_maintenance;
         auto opened = Journal::open(jcfg);
         if (!opened.ok()) return opened.status();
 
@@ -771,6 +803,96 @@ public:
         return send_stream_impl<Message>(std::forward<Fn>(fn), now_ms, wall_time, false);
     }
 
+    // Zero-side-effect CPU cache & branch-predictor dry-run warmup (Chronicle-grade sparse arrival path).
+    // Executes the exact outbound StreamWriter / Fixed encode + BodyLength backpatch + SSE2 CheckSum
+    // pipeline into scratch memory WITHOUT advancing MsgSeqNum, writing to the mmap Journal, or
+    // touching the socket. Safe to call periodically during quiet markets while disconnected or active.
+    template <class Message, class Fn>
+        requires detail::streamable_message<Message>
+    [[nodiscard]] Result<std::size_t> warmup_stream(Fn&& fn) noexcept {
+        return warmup_stream<Message>(std::forward<Fn>(fn), clock_.wall_time());
+    }
+
+    template <class Message, class Fn>
+        requires detail::streamable_message<Message>
+    [[nodiscard]] Result<std::size_t> warmup_stream(Fn&& fn, std::string_view wall_time) noexcept {
+        static_assert(!requires { requires Message::is_group_entry; },
+            "repeating group entries cannot be warmed up as standalone FIX messages");
+        if constexpr (!std::is_same_v<Schema, FlatSchema>) {
+            static_assert(std::is_same_v<Schema, typename Message::schema_type>,
+                "message type does not belong to this DirectInitiator's Schema");
+        }
+        constexpr std::string_view msg_type = Message::msg_type;
+        if (msg_type.empty() || detail::direct_is_admin(msg_type))
+            return Status{ErrorCode::managed_field, tag::msg_type};
+        if (!detail::is_valid_utc_timestamp(wall_time))
+            return Status{ErrorCode::invalid_timestamp, tag::sending_time};
+
+        const auto seq = core_.next_outbound();
+        std::optional<std::uint64_t> last_processed{};
+        if (config_.emit_last_processed_seq) {
+            const auto completed = journal_.completed_inbound_seq();
+            if (completed != 0) last_processed = completed;
+        }
+        detail::StreamBuffer buf = session_prefix_.valid
+            ? detail::StreamBuffer::begin_session_frame(
+                encode_buf_, msg_type, session_prefix_, seq, wall_time, last_processed)
+            : detail::StreamBuffer::begin_frame(
+                encode_buf_, msg_type, make_header(seq, wall_time));
+        if (!buf.ok()) return buf.status();
+        typename Message::stream_writer_type writer{buf};
+        fn(writer);
+        if (const auto req = writer.validate_required(); !req.ok()) return req;
+        return buf.finish_frame();
+    }
+
+    template <class Message>
+        requires requires(const Message& m) { m.view(); }
+    [[nodiscard]] Result<std::size_t> warmup(const Message& message) noexcept {
+        return warmup(message, clock_.wall_time());
+    }
+
+    template <class Message>
+        requires requires(const Message& m) { m.view(); }
+    [[nodiscard]] Result<std::size_t> warmup(const Message& message, std::string_view wall_time) noexcept {
+        static_assert(!requires { requires std::remove_cvref_t<Message>::is_group_entry; },
+            "repeating group entries cannot be warmed up as standalone FIX messages");
+        if constexpr (requires { Schema::template allows_outbound_message<Message>(); }) {
+            static_assert(Schema::template allows_outbound_message<Message>(),
+                "message type does not belong to this DirectInitiator's Schema");
+        }
+        if (message.view().msg_type.empty() || detail::direct_is_admin(message.view().msg_type))
+            return Status{ErrorCode::managed_field, tag::msg_type};
+        return encode_fix(message.view(), make_header(core_.next_outbound(), wall_time), encode_buf_);
+    }
+
+    // Dry-run inbound L1i / LUT / branch-predictor warmup on a sample FIX wire frame.
+    // Uses auxiliary scratch storage so active inbound callbacks and session state are untouched.
+    [[nodiscard]] Status warmup_inbound(std::string_view sample_frame) noexcept {
+        if (sample_frame.size() > config_.max_frame_bytes) return Status{ErrorCode::too_large};
+        FrameView fv{};
+        constexpr auto hints = detail::direct_schema_wire_hints<Schema>();
+        if (const auto st = inspect_frame(sample_frame, fv, hints,
+                CodecLimits{config_.max_frame_bytes, config_.verify_checksum}); !st.ok())
+            return st;
+        if (fv.consumed != sample_frame.size()) return Status{ErrorCode::invalid_frame};
+        FlatMessageView message{};
+        if (const auto st = parse_flat_verified(fv, aux_parse_fields_, message, hints); !st.ok())
+            return st;
+        detail::ParsedFieldIndex warm_index{};
+        message.bind_index(&warm_index);
+        const auto tags = detail::direct_extract_tags(message);
+        if (tags.dup_tag != 0) return Status{ErrorCode::duplicate_field, static_cast<int>(tags.dup_tag)};
+        if (tags.msg_type == nullptr || tags.sending_time == nullptr)
+            return Status{ErrorCode::invalid_header, tag::msg_type};
+        std::int64_t sent_ms{};
+        detail::UtcDayCache tmp_utc = utc_day_cache_;
+        if (!tmp_utc.parse_utc_ms(tags.sending_time->value, sent_ms))
+            return Status{ErrorCode::invalid_timestamp, tag::sending_time};
+        return detail::direct_schema_validate<Schema>(
+            message, tags.msg_type->value, tags.msg_type->offset, config_.unexpected_field_policy);
+    }
+
     // Flush all queued outbound / replay frames to transport (coalesces via writev/sendmsg when available).
     [[nodiscard]] Status flush() noexcept {
         return flush(clock_.now_ms());
@@ -828,6 +950,11 @@ public:
     [[nodiscard]] Status poll_maintenance() noexcept {
         if (!journal_.needs_maintenance()) return Status::success();
         return journal_.poll_maintenance();
+    }
+
+    // Waits synchronously for any in-flight asynchronous journal maintenance tasks.
+    [[nodiscard]] Status flush_maintenance() noexcept {
+        return journal_.flush_maintenance();
     }
 
     [[nodiscard]] Status logout(std::string_view reason = {}) noexcept {
@@ -2474,7 +2601,8 @@ private:
             return fail(Status{ErrorCode::identity_mismatch, tag::sender_comp_id});
         if (tags.target == nullptr || tags.target->value != config_.local_comp_id)
             return fail(Status{ErrorCode::identity_mismatch, tag::target_comp_id});
-        if (tags.sending_time == nullptr || !detail::is_valid_utc_timestamp(tags.sending_time->value))
+        std::int64_t sent_ms{};
+        if (tags.sending_time == nullptr || !utc_day_cache_.parse_utc_ms(tags.sending_time->value, sent_ms))
             return fail(Status{ErrorCode::invalid_timestamp, tag::sending_time});
 
         const bool poss_dup = tags.poss_dup != nullptr && tags.poss_dup->value == "Y";
@@ -2495,15 +2623,12 @@ private:
         }
 
         if (config_.check_sending_time) {
-            std::int64_t sent_ms{}, cur_ms{};
-            if (!detail::direct_parse_utc_ms(tags.sending_time->value, sent_ms))
-                return fail(Status{ErrorCode::invalid_timestamp, tag::sending_time});
             if (!wall_time_ms_valid_) {
-                if (!detail::direct_parse_utc_ms(wall_time_, cached_wall_ms_))
+                if (!utc_day_cache_.parse_utc_ms(wall_time_, cached_wall_ms_))
                     return fail(Status{ErrorCode::invalid_timestamp, tag::sending_time});
                 wall_time_ms_valid_ = true;
             }
-            cur_ms = cached_wall_ms_;
+            const std::int64_t cur_ms = cached_wall_ms_;
             const auto diff = sent_ms >= cur_ms
                 ? static_cast<std::uint64_t>(sent_ms - cur_ms)
                 : static_cast<std::uint64_t>(cur_ms - sent_ms);
@@ -2836,6 +2961,7 @@ private:
     std::string_view wall_time_{};
     std::int64_t cached_wall_ms_{};
     bool wall_time_ms_valid_{};
+    detail::UtcDayCache utc_day_cache_{};
     std::uint64_t now_ms_{};
     std::uint64_t peer_ack_seq_{};
     std::uint64_t connect_deadline_{};

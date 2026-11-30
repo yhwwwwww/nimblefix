@@ -5,6 +5,10 @@
 #include <cstdint>
 #include <limits>
 
+#if defined(__SSE2__) || defined(__x86_64__) || defined(_M_X64)
+#include <emmintrin.h>
+#endif
+
 namespace nimblefix {
 namespace {
 
@@ -84,8 +88,11 @@ constexpr auto builtin_any_mask = make_builtin_any_mask();
     return false;
 }
 
-Status validate_hints(WireHints hints) noexcept {
-    if (hints.length_data_pairs.empty()) return Status::success();
+Status validate_hints(WireHints hints, bool* out_builtin_only = nullptr) noexcept {
+    if (hints.length_data_pairs.empty()) {
+        if (out_builtin_only != nullptr) *out_builtin_only = true;
+        return Status::success();
+    }
     if (hints.length_data_pairs.size() > max_wire_hint_pairs)
         return {ErrorCode::capacity_exceeded, 0, max_wire_hint_pairs};
 
@@ -112,6 +119,7 @@ Status validate_hints(WireHints hints) noexcept {
         if ((seen_builtin & bit) != 0) return error(ErrorCode::invalid_value, pair.length_tag, i);
         seen_builtin |= bit;
     }
+    if (out_builtin_only != nullptr) *out_builtin_only = all_builtin;
     if (all_builtin) return Status::success();
 
     const auto same_or_conflicting = [](LengthDataPair a, LengthDataPair b) noexcept {
@@ -316,6 +324,13 @@ Status read_body_tag(std::string_view input,
 
 } // namespace
 
+Result<WireHints> prevalidate_wire_hints(std::span<const LengthDataPair> pairs) noexcept {
+    bool builtin_only = false;
+    const Status st = validate_hints(WireHints{pairs}, &builtin_only);
+    if (!st.ok()) return st;
+    return WireHints{pairs, true, builtin_only};
+}
+
 Status inspect_frame(std::string_view input,
                      FrameView& output,
                      WireHints hints,
@@ -428,6 +443,20 @@ Status inspect_frame(std::string_view input,
     output.version = version;
     output.body_start_offset = static_cast<std::uint32_t>(body_start);
     output.checksum_offset = static_cast<std::uint32_t>(checksum_offset);
+    if (equals_at == body_start + 2U && begin_delimiter < 0xFFFFU && msg_type_delimiter < 0xFFFFU) {
+        bool msg_type_printable = true;
+        for (std::size_t k = equals_at + 1U; k < msg_type_delimiter; ++k) {
+            const auto ch = static_cast<unsigned char>(input[k]);
+            if (ch < 0x20U || ch == 0x7fU) {
+                msg_type_printable = false;
+                break;
+            }
+        }
+        if (msg_type_printable) {
+            output.begin_delimiter_offset = static_cast<std::uint16_t>(begin_delimiter);
+            output.msg_type_end_offset = static_cast<std::uint16_t>(msg_type_delimiter);
+        }
+    }
     return Status::success();
 }
 
@@ -451,15 +480,22 @@ Status parse_flat_verified(FrameView frame,
     output.frame_ = {};
     output.fields_ = {};
     output.parsed_index_ = nullptr;
+    output.ascii_verified_ = false;
     if (frame.bytes.size() < min_fix_frame_bytes || frame.consumed != frame.bytes.size())
         return {ErrorCode::invalid_frame, 0, 0};
 
+    const char* const raw_bytes = frame.bytes.data();
+    const std::size_t frame_len = frame.bytes.size();
     const std::size_t checksum_offset = frame.checksum_offset != 0
         ? static_cast<std::size_t>(frame.checksum_offset)
-        : (frame.bytes.size() - checksum_field_bytes);
-    const std::size_t first_header_delimiter = frame.bytes.find(soh);
-    if (first_header_delimiter == std::string_view::npos || first_header_delimiter + 1 >= checksum_offset)
-        return {ErrorCode::invalid_header, tag::begin_string, 0};
+        : (frame_len - checksum_field_bytes);
+
+    std::size_t first_header_delimiter = frame.begin_delimiter_offset;
+    if (first_header_delimiter == 0) {
+        first_header_delimiter = frame.bytes.find(soh);
+        if (first_header_delimiter == std::string_view::npos || first_header_delimiter + 1 >= checksum_offset)
+            return {ErrorCode::invalid_header, tag::begin_string, 0};
+    }
     std::size_t body_start = frame.body_start_offset;
     if (body_start == 0) {
         const std::size_t second_header_delimiter = frame.bytes.find(soh, first_header_delimiter + 1);
@@ -475,12 +511,10 @@ Status parse_flat_verified(FrameView frame,
                          std::size_t field_offset) noexcept -> Status {
         if (count == scratch.size())
             return error(ErrorCode::capacity_exceeded, field_tag, field_offset);
-        scratch[count++] = FieldView{field_tag, frame.bytes.substr(value_start, value_length), field_offset};
+        scratch[count++] = FieldView{field_tag, {raw_bytes + value_start, value_length}, field_offset};
         return Status::success();
     };
 
-    const char* const raw_bytes = frame.bytes.data();
-    const std::size_t frame_len = frame.bytes.size();
     bool has_extra_hints = false;
     std::uint64_t extra_len_bloom = 0;
     std::uint64_t extra_data_bloom = 0;
@@ -494,28 +528,95 @@ Status parse_flat_verified(FrameView frame,
         }
     }
 
+    bool fast_framed = false;
+    if (frame.begin_delimiter_offset != 0 && frame.msg_type_end_offset != 0 &&
+        scratch.size() >= 4U && checksum_offset + checksum_field_bytes == frame_len &&
+        raw_bytes[checksum_offset] == '1' && raw_bytes[checksum_offset + 1U] == '0' &&
+        raw_bytes[checksum_offset + 2U] == '=') [[likely]] {
+        const std::size_t b_delim = frame.begin_delimiter_offset;
+        const std::size_t m_end = frame.msg_type_end_offset;
+        scratch[0] = FieldView{tag::begin_string, {raw_bytes + 2U, b_delim - 2U}, 0};
+        scratch[1] = FieldView{tag::body_length, {raw_bytes + b_delim + 3U, body_start - 1U - (b_delim + 3U)}, b_delim + 1U};
+        scratch[2] = FieldView{tag::msg_type, {raw_bytes + body_start + 3U, m_end - (body_start + 3U)}, body_start};
+        count = 3U;
+        cursor = m_end + 1U;
+        fast_framed = true;
+    }
+
+    constexpr std::uint64_t kFramingTagMask =
+        (std::uint64_t{1} << tag::begin_string) | (std::uint64_t{1} << tag::body_length) |
+        (std::uint64_t{1} << tag::check_sum) | (std::uint64_t{1} << tag::msg_type);
+
+#if defined(__SSE2__) || defined(__x86_64__) || defined(_M_X64)
+    const __m128i v_soh = _mm_set1_epi8(soh);
+    const __m128i v_hi_mask = _mm_set1_epi8(static_cast<char>(0xe0));
+    const __m128i v_zero = _mm_setzero_si128();
+    const __m128i v_del = _mm_set1_epi8(0x7f);
+#endif
+
+    bool saw_data_field = false;
     Status status{};
-    while (cursor < frame_len) {
+    const std::size_t loop_limit = fast_framed ? checksum_offset : frame_len;
+    while (cursor < loop_limit) {
         std::uint32_t current_tag = 0;
         std::size_t equals = 0;
-        status = scan_tag(frame.bytes, cursor, frame_len, current_tag, equals);
-        if (!status.ok()) return status;
-        const std::size_t value_start = equals + 1;
-        if (cursor == checksum_offset) {
+        if (checksum_offset > cursor && checksum_offset - cursor >= 5U) [[likely]] {
+            const auto* p = reinterpret_cast<const unsigned char*>(raw_bytes + cursor);
+            const unsigned d0 = static_cast<unsigned>(p[0]) - static_cast<unsigned>('0');
+            if (d0 - 1U >= 9U) [[unlikely]] return {ErrorCode::invalid_tag, 0, cursor};
+            if (p[1] == '=') {
+                current_tag = d0;
+                equals = cursor + 1U;
+            } else {
+                const unsigned d1 = static_cast<unsigned>(p[1]) - static_cast<unsigned>('0');
+                if (d1 > 9U) [[unlikely]] return {ErrorCode::invalid_tag, 0, cursor + 1U};
+                if (p[2] == '=') {
+                    current_tag = d0 * 10U + d1;
+                    equals = cursor + 2U;
+                } else {
+                    const unsigned d2 = static_cast<unsigned>(p[2]) - static_cast<unsigned>('0');
+                    if (d2 > 9U) [[unlikely]] return {ErrorCode::invalid_tag, 0, cursor + 2U};
+                    if (p[3] == '=') {
+                        current_tag = d0 * 100U + d1 * 10U + d2;
+                        equals = cursor + 3U;
+                    } else {
+                        const unsigned d3 = static_cast<unsigned>(p[3]) - static_cast<unsigned>('0');
+                        if (d3 > 9U) [[unlikely]] return {ErrorCode::invalid_tag, 0, cursor + 3U};
+                        if (p[4] == '=') {
+                            current_tag = d0 * 1000U + d1 * 100U + d2 * 10U + d3;
+                            equals = cursor + 4U;
+                        } else {
+                            status = scan_tag(frame.bytes, cursor, frame_len, current_tag, equals);
+                            if (!status.ok()) return status;
+                        }
+                    }
+                }
+            }
+        } else {
+            status = scan_tag(frame.bytes, cursor, frame_len, current_tag, equals);
+            if (!status.ok()) return status;
+        }
+
+        const std::size_t value_start = equals + 1U;
+        if (!fast_framed && cursor == checksum_offset) {
             if (current_tag != tag::check_sum) return {ErrorCode::invalid_checksum, tag::check_sum, cursor};
-            status = add_field(current_tag, value_start, 3, cursor);
+            status = add_field(current_tag, value_start, 3U, cursor);
             if (!status.ok()) return status;
             cursor = frame_len;
             continue;
         }
-        if (cursor > checksum_offset || current_tag == tag::check_sum)
+        if (cursor > checksum_offset) [[unlikely]]
             return {ErrorCode::invalid_checksum, tag::check_sum, cursor};
-        if ((current_tag == tag::begin_string && cursor != 0) ||
-            (current_tag == tag::body_length && cursor != first_header_delimiter + 1) ||
-            (current_tag == tag::msg_type && cursor != body_start))
-            return {ErrorCode::invalid_header, static_cast<int>(current_tag), cursor};
+        if (current_tag < 64U && ((kFramingTagMask >> current_tag) & 1ULL) != 0) [[unlikely]] {
+            if (current_tag == tag::check_sum)
+                return {ErrorCode::invalid_checksum, tag::check_sum, cursor};
+            if ((current_tag == tag::begin_string && cursor != 0) ||
+                (current_tag == tag::body_length && cursor != first_header_delimiter + 1U) ||
+                (current_tag == tag::msg_type && cursor != body_start))
+                return {ErrorCode::invalid_header, static_cast<int>(current_tag), cursor};
+        }
 
-        if (is_builtin_len_or_data_tag(current_tag) || has_extra_hints) {
+        if (is_builtin_len_or_data_tag(current_tag) || has_extra_hints) [[unlikely]] {
             LengthDataPair pair{};
             if (find_length_pair_fast(current_tag, hints, has_extra_hints, extra_len_bloom, pair)) {
                 std::size_t length_delimiter = 0;
@@ -556,6 +657,7 @@ Status parse_flat_verified(FrameView frame,
                     return error(ErrorCode::invalid_value, data_tag, data_delimiter);
                 status = add_field(data_tag, data_start, data_length, data_field_start);
                 if (!status.ok()) return status;
+                saw_data_field = true;
                 cursor = data_delimiter + 1;
                 continue;
             }
@@ -563,8 +665,40 @@ Status parse_flat_verified(FrameView frame,
                 return error(ErrorCode::invalid_value, current_tag, cursor);
         }
 
+        // Fast 1-character value check (Side, OrdType, ExecType, OrdStatus, PartyIDSource, PartyRole, etc.).
+        if (value_start + 1U < checksum_offset && raw_bytes[value_start + 1U] == soh) {
+            const auto ch = static_cast<unsigned char>(raw_bytes[value_start]);
+            if (ch < 0x20U || ch == 0x7fU) [[unlikely]]
+                return error(ErrorCode::invalid_value, current_tag, value_start);
+            if (count == scratch.size()) [[unlikely]]
+                return error(ErrorCode::capacity_exceeded, current_tag, cursor);
+            scratch[count++] = FieldView{current_tag, {raw_bytes + value_start, 1U}, cursor};
+            cursor = value_start + 2U;
+            continue;
+        }
+
         // Single-pass scan for SOH delimiter + ASCII printable text validation.
         std::size_t delimiter = value_start;
+#if defined(__SSE2__) || defined(__x86_64__) || defined(_M_X64)
+        while (checksum_offset - delimiter >= 16U) {
+            const __m128i chunk = _mm_loadu_si128(reinterpret_cast<const __m128i*>(raw_bytes + delimiter));
+            const unsigned soh_mask = static_cast<unsigned>(_mm_movemask_epi8(_mm_cmpeq_epi8(chunk, v_soh)));
+            const __m128i ctrl = _mm_cmpeq_epi8(_mm_and_si128(chunk, v_hi_mask), v_zero);
+            const __m128i del = _mm_cmpeq_epi8(chunk, v_del);
+            const unsigned bad_mask = static_cast<unsigned>(_mm_movemask_epi8(_mm_or_si128(ctrl, del)));
+            if (soh_mask != 0U) {
+                const unsigned pos = static_cast<unsigned>(__builtin_ctz(soh_mask));
+                const unsigned before_mask = (1U << pos) - 1U;
+                if ((bad_mask & before_mask) != 0U) [[unlikely]]
+                    return error(ErrorCode::invalid_value, current_tag, value_start);
+                delimiter += pos;
+                goto found_delimiter;
+            }
+            if (bad_mask != 0U) [[unlikely]]
+                return error(ErrorCode::invalid_value, current_tag, value_start);
+            delimiter += 16U;
+        }
+#endif
         while (delimiter < checksum_offset) {
             const unsigned char ch = static_cast<unsigned char>(raw_bytes[delimiter]);
             if (ch == static_cast<unsigned char>(soh)) break;
@@ -572,17 +706,30 @@ Status parse_flat_verified(FrameView frame,
                 return error(ErrorCode::invalid_value, current_tag, value_start);
             ++delimiter;
         }
-        if (delimiter == checksum_offset)
+#if defined(__SSE2__) || defined(__x86_64__) || defined(_M_X64)
+    found_delimiter:
+#endif
+        if (delimiter == checksum_offset) [[unlikely]]
             return error(ErrorCode::invalid_frame, current_tag, checksum_offset);
-        if (delimiter == value_start)
+        if (delimiter == value_start) [[unlikely]]
             return error(ErrorCode::invalid_value, current_tag, value_start);
-        status = add_field(current_tag, value_start, delimiter - value_start, cursor);
-        if (!status.ok()) return status;
-        cursor = delimiter + 1;
+        if (count == scratch.size()) [[unlikely]]
+            return error(ErrorCode::capacity_exceeded, current_tag, cursor);
+        scratch[count++] = FieldView{current_tag, {raw_bytes + value_start, delimiter - value_start}, cursor};
+        cursor = delimiter + 1U;
+    }
+
+    if (fast_framed) {
+        if (cursor != checksum_offset) [[unlikely]]
+            return {ErrorCode::invalid_checksum, tag::check_sum, cursor};
+        if (count == scratch.size()) [[unlikely]]
+            return error(ErrorCode::capacity_exceeded, tag::check_sum, checksum_offset);
+        scratch[count++] = FieldView{tag::check_sum, {raw_bytes + checksum_offset + 3U, 3U}, checksum_offset};
     }
 
     output.frame_ = frame.bytes;
     output.fields_ = std::span<const FieldView>(scratch.data(), count);
+    output.ascii_verified_ = !saw_data_field;
     return Status::success();
 }
 
@@ -594,6 +741,7 @@ Status parse_flat(FrameView frame,
     output.frame_ = {};
     output.fields_ = {};
     output.parsed_index_ = nullptr;
+    output.ascii_verified_ = false;
     if (frame.bytes.empty() || frame.consumed != frame.bytes.size())
         return {ErrorCode::invalid_frame, 0, 0};
 

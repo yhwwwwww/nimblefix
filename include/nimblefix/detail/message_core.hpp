@@ -121,35 +121,137 @@ inline constexpr std::uint32_t last_msg_seq_num_processed_tag = tag::last_msg_se
     return static_cast<unsigned>((value[position] - '0') * 10 + (value[position + 1] - '0'));
 }
 
+[[nodiscard]] constexpr unsigned timestamp_bad_digit(char ch) noexcept {
+    return static_cast<unsigned>(static_cast<unsigned char>(ch) - static_cast<unsigned char>('0')) > 9U ? 1U : 0U;
+}
+
 // FIX timestamps allow seconds, milliseconds, microseconds, or nanoseconds.
 [[nodiscard]] constexpr bool is_valid_utc_timestamp(std::string_view value) noexcept {
-    if (value.size() != timestamp_seconds_len && value.size() != timestamp_millis_len &&
-        value.size() != timestamp_micros_len && value.size() != timestamp_nanos_len) return false;
-    if (value.data() == nullptr) return false;
-    for (std::size_t i = 0; i < value.size(); ++i) {
-        if (i == 8) {
-            if (value[i] != '-') return false;
-        } else if (i == 11 || i == 14) {
-            if (value[i] != ':') return false;
-        } else if (i == 17) {
-            if (value[i] != '.') return false;
-        } else if (value[i] < '0' || value[i] > '9') {
-            return false;
+    const std::size_t n = value.size();
+    if (n != timestamp_seconds_len && n != timestamp_millis_len &&
+        n != timestamp_micros_len && n != timestamp_nanos_len) [[unlikely]] return false;
+    if (value.data() == nullptr) [[unlikely]] return false;
+    if (value[8] != '-' || value[11] != ':' || value[14] != ':' ||
+        (n > timestamp_seconds_len && value[17] != '.')) [[unlikely]] {
+        return false;
+    }
+    unsigned bad = timestamp_bad_digit(value[0]) | timestamp_bad_digit(value[1]) |
+                   timestamp_bad_digit(value[2]) | timestamp_bad_digit(value[3]) |
+                   timestamp_bad_digit(value[4]) | timestamp_bad_digit(value[5]) |
+                   timestamp_bad_digit(value[6]) | timestamp_bad_digit(value[7]) |
+                   timestamp_bad_digit(value[9]) | timestamp_bad_digit(value[10]) |
+                   timestamp_bad_digit(value[12]) | timestamp_bad_digit(value[13]) |
+                   timestamp_bad_digit(value[15]) | timestamp_bad_digit(value[16]);
+    if (n >= timestamp_millis_len) {
+        bad |= timestamp_bad_digit(value[18]) | timestamp_bad_digit(value[19]) | timestamp_bad_digit(value[20]);
+        if (n >= timestamp_micros_len) {
+            bad |= timestamp_bad_digit(value[21]) | timestamp_bad_digit(value[22]) | timestamp_bad_digit(value[23]);
+            if (n == timestamp_nanos_len) {
+                bad |= timestamp_bad_digit(value[24]) | timestamp_bad_digit(value[25]) | timestamp_bad_digit(value[26]);
+            }
         }
     }
-    constexpr std::array<unsigned, 12> month_days{31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    if (bad != 0U) [[unlikely]] return false;
+
+    constexpr std::array<unsigned, 12> month_days{{31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31}};
     const auto month = timestamp_two_digits(value, 4);
     const auto day = timestamp_two_digits(value, 6);
     const auto hour = timestamp_two_digits(value, 9);
     const auto minute = timestamp_two_digits(value, 12);
     const auto second = timestamp_two_digits(value, 15);
-    if (month < 1 || month > 12 || hour > 23 || minute > 59 || second > 60) return false;
+    if (month < 1 || month > 12 || hour > 23 || minute > 59 || second > 60) [[unlikely]] return false;
     unsigned max_day = month_days[month - 1];
-    const auto year = static_cast<unsigned>((value[0] - '0') * 1000 + (value[1] - '0') * 100 +
-        (value[2] - '0') * 10 + (value[3] - '0'));
-    if (month == 2 && ((year % 4 == 0 && year % 100 != 0) || year % 400 == 0)) ++max_day;
+    if (month == 2) {
+        const auto year = static_cast<unsigned>((value[0] - '0') * 1000 + (value[1] - '0') * 100 +
+            (value[2] - '0') * 10 + (value[3] - '0'));
+        if ((year % 4 == 0 && year % 100 != 0) || year % 400 == 0) ++max_day;
+    }
     return day >= 1 && day <= max_day;
 }
+
+[[nodiscard]] constexpr std::int64_t days_from_civil(int y, unsigned m, unsigned d) noexcept {
+    y -= (m <= 2) ? 1 : 0;
+    const int era = (y >= 0 ? y : y - 399) / 400;
+    const unsigned yoe = static_cast<unsigned>(y - era * 400);
+    const unsigned doy = (153U * (m > 2 ? m - 3U : m + 9U) + 2U) / 5U + d - 1U;
+    const unsigned doe = yoe * 365U + yoe / 4U - yoe / 100U + doy;
+    return static_cast<std::int64_t>(era) * 146097LL + static_cast<std::int64_t>(doe) - 719468LL;
+}
+
+[[nodiscard]] constexpr std::uint64_t pack_day_prefix8(std::string_view v) noexcept {
+    return static_cast<std::uint64_t>(static_cast<unsigned char>(v[0])) |
+           (static_cast<std::uint64_t>(static_cast<unsigned char>(v[1])) << 8U) |
+           (static_cast<std::uint64_t>(static_cast<unsigned char>(v[2])) << 16U) |
+           (static_cast<std::uint64_t>(static_cast<unsigned char>(v[3])) << 24U) |
+           (static_cast<std::uint64_t>(static_cast<unsigned char>(v[4])) << 32U) |
+           (static_cast<std::uint64_t>(static_cast<unsigned char>(v[5])) << 40U) |
+           (static_cast<std::uint64_t>(static_cast<unsigned char>(v[6])) << 48U) |
+           (static_cast<std::uint64_t>(static_cast<unsigned char>(v[7])) << 56U);
+}
+
+// Single-pass FIX UTCTimestamp validator + epoch-millisecond parser with
+// per-session YYYYMMDD prefix caching (eliminates daily calendar arithmetic on
+// hot inbound SendingTime skew checks).
+struct UtcDayCache {
+    std::uint64_t day_prefix{};
+    std::int64_t day_epoch_ms{};
+    bool valid{false};
+
+    [[nodiscard]] constexpr bool parse_utc_ms(std::string_view value, std::int64_t& millis) noexcept {
+        const std::size_t n = value.size();
+        if (n != timestamp_seconds_len && n != timestamp_millis_len &&
+            n != timestamp_micros_len && n != timestamp_nanos_len) [[unlikely]] return false;
+        if (value.data() == nullptr) [[unlikely]] return false;
+        const std::uint64_t prefix = pack_day_prefix8(value);
+        if (valid && prefix == day_prefix) [[likely]] {
+            if (value[8] != '-' || value[11] != ':' || value[14] != ':' ||
+                (n > timestamp_seconds_len && value[17] != '.')) [[unlikely]] {
+                return false;
+            }
+            unsigned bad = timestamp_bad_digit(value[9]) | timestamp_bad_digit(value[10]) |
+                           timestamp_bad_digit(value[12]) | timestamp_bad_digit(value[13]) |
+                           timestamp_bad_digit(value[15]) | timestamp_bad_digit(value[16]);
+            unsigned frac_ms = 0;
+            if (n >= timestamp_millis_len) {
+                bad |= timestamp_bad_digit(value[18]) | timestamp_bad_digit(value[19]) | timestamp_bad_digit(value[20]);
+                frac_ms = static_cast<unsigned>((value[18] - '0') * 100 + (value[19] - '0') * 10 + (value[20] - '0'));
+                if (n >= timestamp_micros_len) {
+                    bad |= timestamp_bad_digit(value[21]) | timestamp_bad_digit(value[22]) | timestamp_bad_digit(value[23]);
+                    if (n == timestamp_nanos_len) {
+                        bad |= timestamp_bad_digit(value[24]) | timestamp_bad_digit(value[25]) | timestamp_bad_digit(value[26]);
+                    }
+                }
+            }
+            if (bad != 0U) [[unlikely]] return false;
+            const auto hour = timestamp_two_digits(value, 9);
+            const auto minute = timestamp_two_digits(value, 12);
+            const auto second = timestamp_two_digits(value, 15);
+            if (hour > 23 || minute > 59 || second > 60) [[unlikely]] return false;
+            const auto clamped_sec = second == 60U ? 59U : second;
+            millis = day_epoch_ms +
+                static_cast<std::int64_t>((hour * 3600U + minute * 60U + clamped_sec) * 1000U + frac_ms);
+            return true;
+        }
+        if (!is_valid_utc_timestamp(value)) return false;
+        const int year = (value[0] - '0') * 1000 + (value[1] - '0') * 100 +
+                         (value[2] - '0') * 10 + (value[3] - '0');
+        const auto month = timestamp_two_digits(value, 4);
+        const auto day = timestamp_two_digits(value, 6);
+        const auto hour = timestamp_two_digits(value, 9);
+        const auto minute = timestamp_two_digits(value, 12);
+        const auto second = timestamp_two_digits(value, 15);
+        const auto clamped_sec = second == 60U ? 59U : second;
+        const unsigned frac_ms = n >= timestamp_millis_len
+            ? static_cast<unsigned>((value[18] - '0') * 100 + (value[19] - '0') * 10 + (value[20] - '0'))
+            : 0U;
+        day_prefix = prefix;
+        day_epoch_ms = days_from_civil(year, month, day) * 86'400'000LL;
+        valid = true;
+        millis = day_epoch_ms +
+            static_cast<std::int64_t>((hour * 3600U + minute * 60U + clamped_sec) * 1000U + frac_ms);
+        return true;
+    }
+};
 
 // Compare two already-validated FIX UTC timestamps numerically across
 // second / millisecond / microsecond / nanosecond precisions.

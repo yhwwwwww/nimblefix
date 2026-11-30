@@ -179,7 +179,13 @@ int main() {
     while (running.load(std::memory_order_relaxed)) {
         (void)init.poll_once();
         (void)init.reconnect_if_due();
-        (void)init.poll_maintenance(); // 在热路径外预分配与清理日志分段
+        (void)init.poll_maintenance(); // 在热路径外预分配与清理日志分段（或开启 cfg.journal_async_maintenance = true 交由后台线程）
+        // 可选稀疏发单缓存预热（0 堆分配，不推进 MsgSeqNum、不写 Journal、不向网络发送字节）：
+        // (void)init.warmup_stream<fix::NewOrderSingle>([](auto& w) {
+        //     w.cl_ord_id("WARM").symbol("AAPL").side('1')
+        //      .transact_time("20261125-09:30:00.000000")
+        //      .order_qty(nf::Decimal{100, 0}).ord_type('1');
+        // });
     }
     (void)init.logout("shutdown");
 }
@@ -515,7 +521,7 @@ nimblefix-schema-gen --output generated/fix44.hpp --namespace my::fix44 schemas/
 nimblefix-schema-gen --output generated/venue.hpp --namespace my::venue \
   --messages NewOrderSingle,OrderCancelRequest,ExecutionReport schemas/standard/FIX44.xml
 
-# 3. 从真实 SOH / 竖线('|') / .nfxj 日志自动裁剪未用到的消息与可选字段：
+# 3. 从真实 SOH / 竖线('|') / .nfxj 日志自动裁剪字典并统计学习预期字段顺序（Expected-Order）：
 nimblefix-schema-gen --output generated/venue.hpp --namespace my::venue \
   --from-fix-log ./captures/session.log schemas/standard/FIX44.xml
 

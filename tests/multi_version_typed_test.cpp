@@ -123,10 +123,13 @@ void test_schema_identities_and_xml_parity(const std::filesystem::path& std_sche
         CHECK(uenc.ok());
         nf::FrameView ufv{};
         std::array<nf::FieldView, 32> uscratch{};
+        nf::detail::ParsedFieldIndex uindex{};
         nf::FlatMessageView uflat{};
         CHECK(nf::inspect_frame(std::string_view{ubuf.data(), uenc.value()}, ufv, nf::fix50sp2::Schema::wire_hints()).ok());
         CHECK(nf::parse_flat_verified(ufv, uscratch, uflat, nf::fix50sp2::Schema::wire_hints()).ok());
+        uflat.bind_index(&uindex);
         CHECK(nf::validate_schema_message(d50, uflat, nf::ValidationLevel::strict).ok());
+        CHECK(uindex.schema_id != nullptr); // Full FIX50SP2 compiled fast-path populates O(1) index on all 164 messages
         nf::fix50sp2::UserRequestView uview{uflat};
         CHECK(uview.user_request_id().ok() && uview.user_request_id().value() == "UR-1");
         CHECK(uview.username().ok() && uview.username().value() == "alice");
