@@ -5789,7 +5789,16 @@ Status EngineRuntime::on_error(EngineErrorCallback callback) noexcept {
 
 Result<SessionHandle> EngineRuntime::add_initiator(InitiatorConfig config) noexcept {
     if (!impl_) return Status{ErrorCode::invalid_config};
-    const auto current_life = impl_->life->load(std::memory_order_acquire);
+    const auto wait_if_starting = [&]() noexcept -> EngineLife {
+        auto cur = impl_->life->load(std::memory_order_acquire);
+        while (cur == EngineLife::configured && impl_->has_run.load(std::memory_order_acquire) &&
+               !impl_->stopping.load(std::memory_order_acquire)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            cur = impl_->life->load(std::memory_order_acquire);
+        }
+        return cur;
+    };
+    const auto current_life = wait_if_starting();
     if (!impl_->has_run.load(std::memory_order_acquire)) {
         return impl_->add_initiator_impl(std::move(config), false);
     }
@@ -5873,7 +5882,13 @@ Status EngineRuntime::register_remote_acceptor_route(std::string_view listener_n
         if (!impl_->has_run.load(std::memory_order_acquire)) {
             return impl_->register_remote_route_impl(listener_name, std::move(route));
         }
-        if (impl_->life->load(std::memory_order_acquire) != EngineLife::running)
+        auto cur_life = impl_->life->load(std::memory_order_acquire);
+        while (cur_life == EngineLife::configured && impl_->has_run.load(std::memory_order_acquire) &&
+               !impl_->stopping.load(std::memory_order_acquire)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            cur_life = impl_->life->load(std::memory_order_acquire);
+        }
+        if (cur_life != EngineLife::running)
             return Status{ErrorCode::engine_stopped};
         Impl::AdminCommand cmd{};
         cmd.kind = Impl::AdminCommandKind::register_remote_route;
@@ -5892,7 +5907,13 @@ Status EngineRuntime::unregister_remote_acceptor_route(std::string_view listener
         if (!impl_->has_run.load(std::memory_order_acquire)) {
             return impl_->unregister_remote_route_impl(listener_name, version, local_comp_id, remote_comp_id);
         }
-        if (impl_->life->load(std::memory_order_acquire) != EngineLife::running)
+        auto cur_life = impl_->life->load(std::memory_order_acquire);
+        while (cur_life == EngineLife::configured && impl_->has_run.load(std::memory_order_acquire) &&
+               !impl_->stopping.load(std::memory_order_acquire)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            cur_life = impl_->life->load(std::memory_order_acquire);
+        }
+        if (cur_life != EngineLife::running)
             return Status{ErrorCode::engine_stopped};
         Impl::AdminCommand cmd{};
         cmd.kind = Impl::AdminCommandKind::unregister_remote_route;
@@ -5908,7 +5929,16 @@ Status EngineRuntime::unregister_remote_acceptor_route(std::string_view listener
 
 Result<SessionHandle> EngineRuntime::add_acceptor(AcceptorConfig config) noexcept {
     if (!impl_) return Status{ErrorCode::invalid_config};
-    const auto current_life = impl_->life->load(std::memory_order_acquire);
+    const auto wait_if_starting = [&]() noexcept -> EngineLife {
+        auto cur = impl_->life->load(std::memory_order_acquire);
+        while (cur == EngineLife::configured && impl_->has_run.load(std::memory_order_acquire) &&
+               !impl_->stopping.load(std::memory_order_acquire)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            cur = impl_->life->load(std::memory_order_acquire);
+        }
+        return cur;
+    };
+    const auto current_life = wait_if_starting();
     if (!impl_->has_run.load(std::memory_order_acquire)) {
         return impl_->add_acceptor_impl(std::move(config), false);
     }
@@ -5933,7 +5963,13 @@ Status EngineRuntime::remove_session(std::string_view session_name) noexcept {
     if (!impl_->has_run.load(std::memory_order_acquire)) {
         return impl_->remove_session_impl(session_name, monotonic_ms(), false);
     }
-    if (impl_->life->load(std::memory_order_acquire) != EngineLife::running)
+    auto cur_life = impl_->life->load(std::memory_order_acquire);
+    while (cur_life == EngineLife::configured && impl_->has_run.load(std::memory_order_acquire) &&
+           !impl_->stopping.load(std::memory_order_acquire)) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        cur_life = impl_->life->load(std::memory_order_acquire);
+    }
+    if (cur_life != EngineLife::running)
         return Status{ErrorCode::engine_stopped};
     try {
         Impl::AdminCommand cmd{};
@@ -6039,9 +6075,16 @@ Status EngineRuntime::start() noexcept {
             [](const auto& left, const auto& right) { return left.msg_type < right.msg_type; });
         std::sort(impl_->ignored_messages.begin(), impl_->ignored_messages.end(),
             [](const auto& left, const auto& right) { return left.msg_type < right.msg_type; });
-        impl_->life->store(EngineLife::running, std::memory_order_release);
         const auto status = impl_->initialize_run();
-        if (status.ok()) return status;
+        if (status.ok()) {
+            impl_->life->store(EngineLife::running, std::memory_order_seq_cst);
+            if (impl_->stopping.load(std::memory_order_seq_cst)) {
+                auto expected = EngineLife::running;
+                (void)impl_->life->compare_exchange_strong(expected, EngineLife::stopping,
+                    std::memory_order_seq_cst);
+            }
+            return status;
+        }
         impl_->final_status = status;
     } catch (...) { impl_->final_status = {ErrorCode::capacity_exceeded}; }
     impl_->iteration_finished = true;
@@ -6138,10 +6181,10 @@ std::uint64_t EngineRuntime::dropped_diagnostics() const noexcept {
 
 void EngineRuntime::request_stop() noexcept {
     if (!impl_) return;
-    impl_->stopping.store(true, std::memory_order_release);
+    impl_->stopping.store(true, std::memory_order_seq_cst);
     auto expected = EngineLife::running;
     (void)impl_->life->compare_exchange_strong(expected, EngineLife::stopping,
-        std::memory_order_acq_rel);
+        std::memory_order_seq_cst);
     impl_->wake();
 }
 

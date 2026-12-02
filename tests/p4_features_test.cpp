@@ -339,6 +339,7 @@ void test_dynamic_session_lifecycle_engine() {
     std::thread ini_t([&] { (void)initiator.run(); });
     const std::uint16_t port = wait_listener_port(acceptor, "main");
     CHECK(port != 0);
+    while (!acceptor.running()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
     while (!initiator.running()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
 
     // Dynamically add acceptor & initiator while running!
@@ -473,6 +474,7 @@ void test_sharded_handshake_isolation_and_dynamic_sessions() {
     std::thread ini_t([&] { (void)initiator.run(); });
     const std::uint16_t port = wait_listener_port(acceptor, "main");
     CHECK(port != 0);
+    while (!acceptor.running()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
     while (!initiator.running()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
 
     // Dynamically add 2 acceptors (Shard 0 & Shard 1) routed from isolated handshake shard!
@@ -501,7 +503,10 @@ void test_sharded_handshake_isolation_and_dynamic_sessions() {
             std::this_thread::sleep_for(std::chrono::milliseconds(2));
     }
     CHECK(acc_orders.load() == 20 && ini_reports.load() == 20);
-    CHECK(trading_tids.size() == 2); // Both trading shards processed their sessions independently!
+    {
+        std::lock_guard lock(tid_mu);
+        CHECK(trading_tids.size() == 2); // Both trading shards processed their sessions independently!
+    }
 
     // Runtime deactivate + activate + remove on ShardedEngine with isolated handshake shard.
     CHECK(initiator.deactivate_session("ini-1", "pause shard 1").ok());

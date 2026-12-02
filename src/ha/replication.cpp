@@ -989,6 +989,7 @@ Status JournalReplicationPrimary::wait_caught_up(std::uint32_t timeout_ms) const
     if (impl_->stop_flag.load(std::memory_order_acquire)) return Status{ErrorCode::engine_stopped};
     const std::uint64_t target_barrier = ++impl_->barrier_requested;
     impl_->wake_worker();
+    if (timeout_ms == 0) return Status{ErrorCode::write_stalled};
 
     const auto predicate = [&] {
         if (impl_->stop_flag.load(std::memory_order_acquire)) return true;

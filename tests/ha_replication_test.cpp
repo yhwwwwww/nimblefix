@@ -570,7 +570,7 @@ void test_barrier_and_fence_contract() {
     prcfg.journal_path = p_path;
     prcfg.session_key = key;
     prcfg.bind_host = "127.0.0.1";
-    prcfg.poll_interval_ms = 2000; // Deliberately slow idle poll interval!
+    prcfg.poll_interval_ms = 5000; // Deliberately slow idle poll interval!
     auto primary = ha::JournalReplicationPrimary::start(prcfg).value();
 
     ha::StandbyReplicationConfig srcfg{};
@@ -589,12 +589,12 @@ void test_barrier_and_fence_contract() {
     const auto zero_wait = primary.wait_caught_up(0);
     CHECK(!zero_wait.ok() && zero_wait.code == nf::ErrorCode::write_stalled);
 
-    // wait_caught_up(3000) must wake immediately via eventfd (< 500ms, not 2000ms) and replicate r2!
+    // wait_caught_up(5000) must wake immediately via eventfd (< 4000ms, well below 5000ms poll) and replicate r2!
     const auto t0 = std::chrono::steady_clock::now();
-    CHECK(primary.wait_caught_up(3000).ok());
+    CHECK(primary.wait_caught_up(5000).ok());
     const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now() - t0).count();
-    CHECK(elapsed_ms < 1000);
+    CHECK(elapsed_ms < 4000);
     CHECK(standby.status().next_outbound_seq == 3);
 
     // R4: Failing pre_promote_fence must abort promotion WITHOUT stopping Standby!

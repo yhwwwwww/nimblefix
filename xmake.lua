@@ -686,7 +686,7 @@ task("check")
         import("core.project.project")
         config.load()
         os.vrunv(os.programfile(), {"build"})
-        os.vrunv(os.programfile(), {"test"})
+        os.vrunv(os.programfile(), {"test", "-v"})
         local gen = project.target("nimblefix-schema-gen"):targetfile()
         local root = os.projectdir()
         local cxx = config.get("cxx") or os.getenv("CXX") or "g++"

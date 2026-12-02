@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -302,6 +303,7 @@ public:
         if (shards_.empty() || !map_mutex_ || !lifecycle_mutex_) return Status{ErrorCode::invalid_config};
         try {
             std::lock_guard lifecycle_lock(*lifecycle_mutex_);
+            wait_shards_ready_if_running();
             std::size_t target = shard_index;
             const std::string name = config.name;
             {
@@ -333,6 +335,7 @@ public:
         if (shards_.empty() || !map_mutex_ || !lifecycle_mutex_) return Status{ErrorCode::invalid_config};
         try {
             std::lock_guard lifecycle_lock(*lifecycle_mutex_);
+            wait_shards_ready_if_running();
             std::size_t target = shard_index;
             const std::string name = config.name;
             {
@@ -385,6 +388,7 @@ public:
         if (shards_.empty() || !map_mutex_ || !lifecycle_mutex_) return Status{ErrorCode::invalid_config};
         try {
             std::lock_guard lifecycle_lock(*lifecycle_mutex_);
+            wait_shards_ready_if_running();
             SessionMeta meta{};
             {
                 std::lock_guard lock(*map_mutex_);
@@ -435,37 +439,56 @@ public:
     // Runs Shards 1..K-1 (plus optional isolated handshake shard) on dedicated OS threads
     // and runs Shard 0 on the calling thread until request_stop() or a fatal shard error.
     [[nodiscard]] Status run() noexcept {
-        if (shards_.empty()) return Status{ErrorCode::invalid_config};
+        if (shards_.empty() || !in_run_ || !run_finished_ || !started_shards_)
+            return Status{ErrorCode::invalid_config};
         try {
             const std::size_t k = shards_.size();
             const bool has_hs = (handshake_shard_ != nullptr);
-            std::vector<Status> results(k + (has_hs ? 1U : 0U), Status::success());
+            const std::size_t total = k + (has_hs ? 1U : 0U);
+            started_shards_->store(0, std::memory_order_release);
+            run_finished_->store(false, std::memory_order_release);
+            in_run_->store(true, std::memory_order_release);
+
+            std::vector<Status> results(total, Status::success());
             std::vector<std::thread> workers;
             workers.reserve((k > 0 ? k - 1 : 0) + (has_hs ? 1U : 0U));
 
+            const auto run_one = [this](detail::EngineRuntime& rt) noexcept -> Status {
+                const auto st = rt.start();
+                started_shards_->fetch_add(1, std::memory_order_release);
+                if (!st.ok()) return st;
+                while (rt.running()) {
+                    const auto polled = rt.poll_once(1000);
+                    if (!polled.ok()) return polled;
+                }
+                return Status::success();
+            };
+
             if (has_hs) {
-                workers.emplace_back([this, k, &results] {
-                    results[k] = handshake_shard_->run();
+                workers.emplace_back([this, k, &results, &run_one] {
+                    results[k] = run_one(*handshake_shard_);
                     if (!results[k].ok()) request_stop();
                 });
             }
             for (std::size_t i = 1; i < k; ++i) {
-                workers.emplace_back([this, i, &results] {
-                    results[i] = shards_[i]->run();
+                workers.emplace_back([this, i, &results, &run_one] {
+                    results[i] = run_one(*shards_[i]);
                     if (!results[i].ok()) request_stop();
                 });
             }
-            results[0] = shards_[0]->run();
+            results[0] = run_one(*shards_[0]);
             if (!results[0].ok()) request_stop();
             for (auto& t : workers) {
                 if (t.joinable()) t.join();
             }
+            run_finished_->store(true, std::memory_order_release);
             for (const auto& st : results) {
                 if (!st.ok()) return st;
             }
             return Status::success();
         } catch (...) {
             request_stop();
+            run_finished_->store(true, std::memory_order_release);
             return Status{ErrorCode::capacity_exceeded};
         }
     }
@@ -478,6 +501,11 @@ public:
     }
 
     [[nodiscard]] bool running() const noexcept {
+        const std::size_t total = shards_.size() + (handshake_shard_ ? 1U : 0U);
+        if (total == 0 || !started_shards_ ||
+            started_shards_->load(std::memory_order_acquire) < total) {
+            return false;
+        }
         if (handshake_shard_ && handshake_shard_->running()) return true;
         for (const auto& shard : shards_) {
             if (shard && shard->running()) return true;
@@ -542,17 +570,33 @@ private:
         std::string remote_comp_id;
     };
 
+    void wait_shards_ready_if_running() const noexcept {
+        if (!in_run_ || !started_shards_ || !run_finished_) return;
+        if (!in_run_->load(std::memory_order_acquire)) return;
+        const std::size_t total = shards_.size() + (handshake_shard_ ? 1U : 0U);
+        while (started_shards_->load(std::memory_order_acquire) < total &&
+               !run_finished_->load(std::memory_order_acquire)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    }
+
     ShardedEngine(std::vector<std::unique_ptr<detail::EngineRuntime>> shards,
                   std::unique_ptr<detail::EngineRuntime> handshake_shard) noexcept
         : shards_(std::move(shards)),
           handshake_shard_(std::move(handshake_shard)),
           map_mutex_(std::make_unique<std::mutex>()),
-          lifecycle_mutex_(std::make_unique<std::mutex>()) {}
+          lifecycle_mutex_(std::make_unique<std::mutex>()),
+          started_shards_(std::make_unique<std::atomic<std::size_t>>(0)),
+          in_run_(std::make_unique<std::atomic<bool>>(false)),
+          run_finished_(std::make_unique<std::atomic<bool>>(false)) {}
 
     std::vector<std::unique_ptr<detail::EngineRuntime>> shards_{};
     std::unique_ptr<detail::EngineRuntime> handshake_shard_{};
     mutable std::unique_ptr<std::mutex> map_mutex_{};
     mutable std::unique_ptr<std::mutex> lifecycle_mutex_{};
+    std::unique_ptr<std::atomic<std::size_t>> started_shards_{};
+    std::unique_ptr<std::atomic<bool>> in_run_{};
+    std::unique_ptr<std::atomic<bool>> run_finished_{};
     std::unordered_map<std::string, SessionMeta> sessions_{};
     std::size_t next_rr_shard_{0};
 };

@@ -7,6 +7,7 @@
 #include <ctime>
 #include <filesystem>
 #include <iostream>
+#include <memory>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -67,21 +68,39 @@ template<class Policy>
 bool exchange(const std::filesystem::path& root, const std::string& dictionary, unsigned pass) {
     std::filesystem::create_directories(root / "quickfix");
     const auto identifier = "INDEPENDENT-" + std::to_string(pass);
-    const auto requested_port = available_port();
-    std::ostringstream config;
-    config << "[DEFAULT]\nConnectionType=acceptor\nStartTime=00:00:00\nEndTime=00:00:00\n"
-        << "SocketAcceptPort=" << requested_port << "\nSocketNodelay=Y\nHeartBtInt=30\nUseDataDictionary=Y\n"
-        "ResetOnLogon=N\nResetOnLogout=N\nResetOnDisconnect=N\n"
-        "DataDictionary=" << dictionary << "\nFileStorePath=" << (root / "quickfix").string()
-        << "\n[SESSION]\nBeginString=FIX.4.4\nSenderCompID=SELL\nTargetCompID=BUY\n";
-    std::istringstream input{config.str()};
-    FIX::SessionSettings settings{input};
-    FIX::FileStoreFactory stores{settings};
     Peer peer{identifier};
-    FIX::SocketAcceptor server{peer, stores, settings};
-    server.start();
-    if (server.sessionToPort().empty()) { server.stop(); return false; }
-    const auto port = server.sessionToPort().begin()->second;
+    std::unique_ptr<FIX::SessionSettings> settings;
+    std::unique_ptr<FIX::FileStoreFactory> stores;
+    std::unique_ptr<FIX::SocketAcceptor> server_ptr;
+    std::uint16_t port = 0;
+    for (int attempt = 0; attempt < 8; ++attempt) {
+        const auto requested_port = available_port();
+        std::ostringstream config;
+        config << "[DEFAULT]\nConnectionType=acceptor\nStartTime=00:00:00\nEndTime=00:00:00\n"
+            << "SocketAcceptPort=" << requested_port << "\nSocketNodelay=Y\nHeartBtInt=30\nUseDataDictionary=Y\n"
+            "ResetOnLogon=N\nResetOnLogout=N\nResetOnDisconnect=N\n"
+            "DataDictionary=" << dictionary << "\nFileStorePath=" << (root / "quickfix").string()
+            << "\n[SESSION]\nBeginString=FIX.4.4\nSenderCompID=SELL\nTargetCompID=BUY\n";
+        std::istringstream input{config.str()};
+        try {
+            auto s = std::make_unique<FIX::SessionSettings>(input);
+            auto f = std::make_unique<FIX::FileStoreFactory>(*s);
+            auto acc = std::make_unique<FIX::SocketAcceptor>(peer, *f, *s);
+            acc->start();
+            if (!acc->sessionToPort().empty()) {
+                port = acc->sessionToPort().begin()->second;
+                settings = std::move(s);
+                stores = std::move(f);
+                server_ptr = std::move(acc);
+                break;
+            }
+            acc->stop();
+        } catch (...) {
+            // Ephemeral port may be grabbed by a concurrent test process; retry with a fresh port.
+        }
+    }
+    if (!server_ptr || port == 0) return false;
+    auto& server = *server_ptr;
 
     std::atomic<bool> received{}, correct_thread{};
     std::atomic<unsigned> errors{};
