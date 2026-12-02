@@ -672,8 +672,14 @@ leg50.settings.use_schema<nf::fix50sp2::Schema>();
   (void)engine.request_reconnect("venue-a");               // Immediate disconnect + reconnect
   // When disconnected, adjust persisted next_inbound_seq / next_outbound_seq (both >= 1):
   (void)engine.adjust_sequences("client-42", /*next_in=*/100, /*next_out=*/250);
+  // Runtime dynamic session lifecycle & operational pause (without restarting Engine / ShardedEngine):
+  auto dyn_h = engine.add_acceptor({.name = "client-new", .listener = "main", .local_comp_id = "GW", .remote_comp_id = "BUY_NEW"});
+  (void)engine.deactivate_session("client-new", "ops pause"); // Graceful logout + block reconnects / inbound Logons
+  (void)engine.activate_session("client-new");                // Resume session
+  (void)engine.remove_session("client-new");                  // Tear down and remove session at runtime
   ```
-- **EOD/BOD Schedule Sequence Reset**: Set `settings.allow_sequence_reset = true`, `settings.schedule.enabled = true`, and `settings.schedule.reset_on_schedule_boundary = true` to automatically advance a sequence epoch at the configured UTC session window boundary.
+- **IANA Timezone, Automatic DST & Chained Schedules**: Set `settings.schedule.timezone` (e.g. `"America/New_York"`, `"Asia/Shanghai"`) and optionally populate `settings.schedule.windows` with `ScheduleWindow::daily(...)` / `ScheduleWindow::weekly(...)` segments. Segments sharing a non-zero `chain_group` share one logical `window_id` so `reset_on_schedule_boundary = true` does not reset sequences across lunch breaks or daily maintenance pauses.
+- **Accept Filtering & Handshake Isolation**: Configure `ListenerConfig::accept_filter` (`ip_allowlist` with IPv4/IPv6 CIDRs, `max_connections_per_sec` / `per_ip_max_connections_per_sec`, `custom_filter`) and `SocketOptions::reuse_port = true` to reject unauthorized or flooding connections at raw `accept()` before TLS handshakes. On `ShardedEngineConfig`, set `isolate_handshakes = true` (and optional `handshake_cpu_core`) to isolate TCP `accept()`, TLS handshakes, and `Logon` routing onto a dedicated shard thread separate from steady-state trading shards.
 - **Low-Latency `SocketOptions`**: Set `socket_options` on `DirectInitiatorConfig`, `InitiatorConfig`, `ListenerConfig`, or `DirectTlsTransport::set_socket_options(sock_opts)` to configure numeric `local_bind_ip` / `local_bind_port`, `tcp_quickack = true` (re-armed after reads on Linux), `so_busy_poll_us`, and `send_buffer_bytes` / `recv_buffer_bytes`.
 
 ### 7.4 Solarflare / AMD TCPDirect (`zf`) Kernel-Bypass Backend

@@ -669,8 +669,14 @@ leg50.settings.use_schema<nf::fix50sp2::Schema>();
   (void)engine.request_reconnect("venue-a");               // 立即断线重连
   // 在会话断开状态下持久化调整下一期望入站/出站序列号（均须 >= 1）：
   (void)engine.adjust_sequences("client-42", /*next_in=*/100, /*next_out=*/250);
+  // 运行期动态会话管理与运维挂起（无需重启 Engine / ShardedEngine）：
+  auto dyn_h = engine.add_acceptor({.name = "client-new", .listener = "main", .local_comp_id = "GW", .remote_comp_id = "BUY_NEW"});
+  (void)engine.deactivate_session("client-new", "ops pause"); // 优雅登出并挂起（禁止重连或拒绝入站 Logon）
+  (void)engine.activate_session("client-new");                // 恢复会话
+  (void)engine.remove_session("client-new");                  // 运行期移除会话
   ```
-- **交易时段边界自动重置序号（EOD/BOD）**：同时开启 `settings.allow_sequence_reset = true`、`settings.schedule.enabled = true` 与 `settings.schedule.reset_on_schedule_boundary = true`，即可在配置的 UTC 会话时间窗切换时自动推进 Epoch 并重置序列号。
+- **IANA 时区、自动夏令时与多段链式日历**：设置 `settings.schedule.timezone`（如 `"America/New_York"`、`"Asia/Shanghai"`）并可配置 `settings.schedule.windows`（`ScheduleWindow::daily(...)` / `ScheduleWindow::weekly(...)`）。共享相同非零 `chain_group` 的窗口段复用同一逻辑 `window_id`，开启 `reset_on_schedule_boundary = true` 时不会在午休或日切维护间隙误重置序列号。
+- **连接准入过滤与握手隔离**：通过 `ListenerConfig::accept_filter`（IPv4/IPv6 CIDR `ip_allowlist`、全局及单 IP 速率限制、`custom_filter` 钩子）与 `SocketOptions::reuse_port = true` 在原始 TCP `accept()` 阶段拦截非法或泛洪连接（早于 TLS 握手与缓冲分配）；在 `ShardedEngineConfig` 设置 `isolate_handshakes = true`（及可选 `handshake_cpu_core`）可将新连接 `accept()`、TLS 握手与 `Logon` 路由完全隔离至独立握手分片，保护交易分片不受开盘重连风暴影响。
 - **低延迟套接字调优（`SocketOptions`）**：在 `DirectInitiatorConfig`、`InitiatorConfig`、`ListenerConfig` 或 `DirectTlsTransport::set_socket_options(sock_opts)` 上配置数字源地址绑定（`local_bind_ip` / `local_bind_port`）、`tcp_quickack = true`（Linux 读后自动重武装）、`so_busy_poll_us` 以及 `send_buffer_bytes` / `recv_buffer_bytes`。
 
 ### 7.4 Solarflare / AMD TCPDirect（`zf`）内核旁路后端

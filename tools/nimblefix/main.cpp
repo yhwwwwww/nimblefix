@@ -964,8 +964,10 @@ int run_engine_instance(EngineInstance &engine, const nf::ConfigDocument &config
 
 template <class Policy>
 int run_engine(const nf::ConfigDocument &configuration, const Arguments &args, nf::EngineConfig runtime_config) {
-    if (configuration.shards > 1) {
-        nf::ShardedEngineConfig scfg{std::move(runtime_config), configuration.shards, configuration.cpu_cores};
+    if (configuration.shards > 1 || configuration.isolate_handshakes) {
+        nf::ShardedEngineConfig scfg{std::move(runtime_config), configuration.shards,
+                                     configuration.cpu_cores, configuration.isolate_handshakes,
+                                     configuration.handshake_cpu_core};
         auto created = nf::ShardedEngine<nf::FlatSchema, Policy>::create(std::move(scfg));
         if (!created.ok()) {
             std::cerr << created.status().message() << '\n';

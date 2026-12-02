@@ -39,8 +39,66 @@ struct AuthenticationConfig {
     std::function<Status(const FlatMessageView &)> verify;
 };
 
-// UTC windows avoid implicit local timezone or DST changes. Bit 0 is Sunday.
-// An overnight window belongs to the weekday on which it starts.
+// A single trading window segment in the schedule's timezone (default UTC).
+// Supports:
+//   1. Daily or overnight windows (start_weekday < 0 && end_weekday < 0), using `weekdays` bitmask.
+//   2. Multi-day continuous windows (start_weekday in 0..6, end_weekday in 0..6), e.g. Sunday 17:00 -> Friday 16:00.
+//   3. Chained windows: multiple segments sharing the same non-zero `chain_group` share one logical
+//      window_id (so reset_on_schedule_boundary does not reset between chained intra-day or weekly segments).
+struct ScheduleWindow {
+    std::uint8_t weekdays{all_weekdays_mask};
+    std::uint32_t start_second{0};
+    std::uint32_t end_second{seconds_per_day};
+    std::int8_t start_weekday{-1};
+    std::int8_t end_weekday{-1};
+    std::uint16_t chain_group{0};
+
+    [[nodiscard]] static constexpr ScheduleWindow daily(
+        std::uint8_t day_mask,
+        std::uint32_t start_sec,
+        std::uint32_t end_sec,
+        std::uint16_t group = 0) noexcept {
+        return ScheduleWindow{day_mask, start_sec, end_sec, -1, -1, group};
+    }
+
+    [[nodiscard]] static constexpr ScheduleWindow weekly(
+        std::int8_t start_day,
+        std::uint32_t start_sec,
+        std::int8_t end_day,
+        std::uint32_t end_sec,
+        std::uint16_t group = 0) noexcept {
+        return ScheduleWindow{all_weekdays_mask, start_sec, end_sec, start_day, end_day, group};
+    }
+
+    [[nodiscard]] constexpr bool is_weekly() const noexcept {
+        return start_weekday >= 0 || end_weekday >= 0;
+    }
+
+    [[nodiscard]] constexpr Status validate() const noexcept {
+        if (is_weekly()) {
+            if (start_weekday < 0 || start_weekday > 6 || end_weekday < 0 || end_weekday > 6)
+                return {ErrorCode::invalid_config};
+            if (start_second >= seconds_per_day || end_second > seconds_per_day)
+                return {ErrorCode::invalid_config};
+            const std::uint32_t w_start =
+                static_cast<std::uint32_t>(start_weekday) * seconds_per_day + start_second;
+            const std::uint32_t w_end =
+                (static_cast<std::uint32_t>(end_weekday) * seconds_per_day + end_second) %
+                (7U * seconds_per_day);
+            if (w_start == w_end) return {ErrorCode::invalid_config};
+            return Status::success();
+        }
+        if (weekdays == 0 || (weekdays & ~all_weekdays_mask) != 0 ||
+            start_second >= seconds_per_day || end_second > seconds_per_day ||
+            start_second == end_second)
+            return {ErrorCode::invalid_config};
+        return Status::success();
+    }
+};
+
+// Session schedule supporting UTC or IANA timezones (with automatic DST via TZif),
+// single daily/overnight windows, multi-day weekly windows, and multi-segment chained windows.
+// Bit 0 is Sunday .. Bit 6 is Saturday. An overnight window belongs to the weekday on which it starts.
 struct SessionSchedule {
     bool enabled{};
     std::uint8_t weekdays{all_weekdays_mask};
@@ -49,47 +107,18 @@ struct SessionSchedule {
     // Opt-in EOD/BOD sequence reset on schedule window transition.
     // Requires enabled == true and SessionSettings::allow_sequence_reset == true.
     bool reset_on_schedule_boundary{false};
+    // Optional IANA timezone name (e.g. "UTC", "America/New_York", "Europe/London", "Asia/Shanghai").
+    // Empty means UTC (zero disk I/O, zero DST).
+    std::string timezone{};
+    // Optional multi-segment / chained schedule windows. When non-empty, supersedes the single
+    // (weekdays, start_second_utc, end_second_utc) fields.
+    std::vector<ScheduleWindow> windows{};
 
-    [[nodiscard]] constexpr Status validate() const noexcept {
-        if (!enabled)
-            return Status::success();
-        if (weekdays == 0 || (weekdays & ~all_weekdays_mask) != 0 ||
-            start_second_utc >= seconds_per_day || end_second_utc > seconds_per_day ||
-            start_second_utc == end_second_utc)
-            return {ErrorCode::invalid_config};
-        return Status::success();
-    }
+    [[nodiscard]] Status validate() const noexcept;
 
-    // Returns the UTC epoch-second start of the schedule window containing `time`,
+    // Returns the UTC epoch-second start of the schedule window (or chain group) containing `time`,
     // or 0 if `time` is outside the schedule (or the schedule is disabled/invalid).
-    [[nodiscard]] std::int64_t window_id(std::chrono::system_clock::time_point time) const noexcept {
-        using namespace std::chrono;
-        if (!enabled || !validate().ok())
-            return 0;
-        const auto day = floor<days>(time);
-        const auto second = duration_cast<seconds>(time - day).count();
-        const auto current_day = weekday(day).c_encoding();
-        const auto allowed = [this](unsigned index) noexcept { return (weekdays & (1U << index)) != 0; };
-        if (start_second_utc < end_second_utc) {
-            if (!allowed(current_day) || second < start_second_utc || second >= end_second_utc)
-                return 0;
-            const auto start_tp = day + seconds{start_second_utc};
-            const auto epoch_sec = duration_cast<seconds>(start_tp.time_since_epoch()).count();
-            return epoch_sec == 0 ? 1 : epoch_sec;
-        }
-        if (second >= start_second_utc) {
-            if (!allowed(current_day)) return 0;
-            const auto start_tp = day + seconds{start_second_utc};
-            const auto epoch_sec = duration_cast<seconds>(start_tp.time_since_epoch()).count();
-            return epoch_sec == 0 ? 1 : epoch_sec;
-        }
-        if (second < end_second_utc && allowed((current_day + 6U) % 7U)) {
-            const auto start_tp = (day - days{1}) + seconds{start_second_utc};
-            const auto epoch_sec = duration_cast<seconds>(start_tp.time_since_epoch()).count();
-            return epoch_sec == 0 ? 1 : epoch_sec;
-        }
-        return 0;
-    }
+    [[nodiscard]] std::int64_t window_id(std::chrono::system_clock::time_point time) const noexcept;
 
     [[nodiscard]] bool contains(std::chrono::system_clock::time_point time) const noexcept {
         if (!enabled)

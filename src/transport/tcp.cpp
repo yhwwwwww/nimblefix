@@ -314,6 +314,11 @@ Result<TcpListener> TcpListener::bind(std::string_view host, std::uint16_t port,
             }
             const int enabled = 1;
             (void)::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &enabled, sizeof(enabled));
+#ifdef SO_REUSEPORT
+            if (options.reuse_port) {
+                (void)::setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &enabled, sizeof(enabled));
+            }
+#endif
             apply_socket_options(fd, options);
             if (::bind(fd, address->ai_addr, address->ai_addrlen) == 0 &&
                 ::listen(fd, backlog) == 0) {
@@ -331,7 +336,7 @@ Result<TcpListener> TcpListener::bind(std::string_view host, std::uint16_t port,
     }
 }
 
-Result<TcpStream> TcpListener::accept() noexcept {
+Result<TcpStream> TcpListener::accept(PeerAddress* peer_out) noexcept {
     if (fd_ < 0) return Status{ErrorCode::invalid_value};
     sockaddr_storage address{};
     socklen_t size = sizeof(address);
@@ -341,6 +346,20 @@ Result<TcpStream> TcpListener::accept() noexcept {
             SOCK_NONBLOCK | SOCK_CLOEXEC);
     } while (fd < 0 && errno == EINTR);
     if (fd >= 0) {
+        if (peer_out != nullptr) {
+            *peer_out = PeerAddress{};
+            if (address.ss_family == AF_INET) {
+                const auto* v4 = reinterpret_cast<const sockaddr_in*>(&address);
+                peer_out->family = AF_INET;
+                std::memcpy(peer_out->bytes.data(), &v4->sin_addr, 4);
+                peer_out->port = ntohs(v4->sin_port);
+            } else if (address.ss_family == AF_INET6) {
+                const auto* v6 = reinterpret_cast<const sockaddr_in6*>(&address);
+                peer_out->family = AF_INET6;
+                std::memcpy(peer_out->bytes.data(), &v6->sin6_addr, 16);
+                peer_out->port = ntohs(v6->sin6_port);
+            }
+        }
         if (!set_nodelay(fd)) {
             const int saved_errno = errno;
             (void)::close(fd);

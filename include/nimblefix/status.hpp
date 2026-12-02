@@ -59,6 +59,8 @@ enum class ErrorCode {
     schedule_closed,
     sequence_reset_denied,
     peer_rejected,
+    access_denied,
+    rate_limited,
 };
 
 struct [[nodiscard]] Status {
@@ -121,6 +123,8 @@ struct [[nodiscard]] Status {
         case ErrorCode::schedule_closed: return "FIX session is outside its configured schedule";
         case ErrorCode::peer_rejected: return "peer rejected a FIX message";
         case ErrorCode::sequence_reset_denied: return "FIX sequence reset is not permitted by policy";
+        case ErrorCode::access_denied: return "connection rejected by listener access filter";
+        case ErrorCode::rate_limited: return "connection rejected by listener rate limit";
         }
         return "unknown error";
     }

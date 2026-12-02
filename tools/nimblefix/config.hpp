@@ -44,6 +44,8 @@ struct ConfigDocument {
     std::vector<AcceptorConfig> acceptors;
     std::size_t shards{1};
     std::vector<int> cpu_cores;
+    bool isolate_handshakes{false};
+    int handshake_cpu_core{-1};
 };
 
 struct ConfigLoadResult {

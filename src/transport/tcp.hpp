@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -15,6 +16,13 @@ namespace nimblefix::detail {
 struct BoundEndpoint {
     std::string host;
     std::uint16_t port{};
+};
+
+// Fixed-size, zero-allocation accepted peer address captured directly from accept4().
+struct PeerAddress {
+    std::uint8_t family{0};                 // AF_INET or AF_INET6 (0 = unknown)
+    std::array<std::uint8_t, 16> bytes{};   // IPv4 in bytes[0..3] or IPv6 in bytes[0..15] (network order)
+    std::uint16_t port{0};
 };
 
 struct SocketIoResult {
@@ -76,7 +84,7 @@ public:
                                                    std::uint16_t port,
                                                    int backlog = 128,
                                                    const SocketOptions& options = {}) noexcept;
-    [[nodiscard]] Result<TcpStream> accept() noexcept;
+    [[nodiscard]] Result<TcpStream> accept(PeerAddress* peer_out = nullptr) noexcept;
     [[nodiscard]] Result<BoundEndpoint> local_endpoint() const noexcept;
     [[nodiscard]] int native_handle() const noexcept { return fd_; }
     [[nodiscard]] int release_handle() noexcept { return std::exchange(fd_, -1); }

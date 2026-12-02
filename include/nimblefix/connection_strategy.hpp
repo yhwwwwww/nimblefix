@@ -35,6 +35,8 @@ struct SocketOptions {
     // Optional SO_SNDBUF / SO_RCVBUF sizes in bytes (0 = OS default).
     std::size_t send_buffer_bytes{};
     std::size_t recv_buffer_bytes{};
+    // Optional SO_REUSEPORT on listening sockets (enables multi-listener kernel accept distribution).
+    bool reuse_port{false};
 };
 
 enum class FailoverPolicy : std::uint8_t {

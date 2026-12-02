@@ -7,6 +7,7 @@
 #include <functional>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -26,6 +27,12 @@ struct ShardedEngineConfig {
     // Optional per-shard CPU core affinity list (e.g., {0, 1, 2, 3}). Empty disables core pinning;
     // if shorter than shard_count, remaining shards stay unpinned.
     std::vector<int> cpu_cores{};
+    // Optional dedicated Accept/TLS/Logon handshake isolation shard. When true, listeners bind and
+    // run TCP accept(), IP/CIDR filtering, TLS handshakes, and initial Logon routing on an isolated
+    // shard thread so reconnect storms never introduce jitter onto steady-state trading shards 0..K-1.
+    bool isolate_handshakes{false};
+    // Optional Linux CPU core pinning for the dedicated handshake isolation shard (-1 = unpinned).
+    int handshake_cpu_core{-1};
 };
 
 // Multi-core Sharded Reactor FIX Engine.
@@ -64,6 +71,9 @@ public:
             }
             if (count == 0 || count > max_shards) return Status{ErrorCode::invalid_config};
             if (config.cpu_cores.size() > max_shards) return Status{ErrorCode::invalid_config};
+            if (config.isolate_handshakes && config.base.io_backend.kind == IoBackendKind::tcpdirect) {
+                return Status{ErrorCode::unsupported};
+            }
 
             const SchemaDescriptor* descriptor = nullptr;
             WireHints schema_wire_hints{};
@@ -78,6 +88,18 @@ public:
                 auto created_tel = TelemetryWriter::create(config.base.telemetry_path, cap);
                 if (!created_tel.ok()) return created_tel.status();
                 shared_tel = std::move(created_tel).value();
+            }
+
+            std::unique_ptr<detail::EngineRuntime> handshake_shard{};
+            if (config.isolate_handshakes) {
+                EngineConfig hs_cfg = config.base;
+                hs_cfg.shared_telemetry = shared_tel;
+                hs_cfg.telemetry_path.clear();
+                hs_cfg.cpu_core = config.handshake_cpu_core;
+                auto created_hs = detail::EngineRuntime::create(std::move(hs_cfg),
+                    std::is_same_v<Policy, Queued>, descriptor, schema_wire_hints);
+                if (!created_hs.ok()) return created_hs.status();
+                handshake_shard = std::move(created_hs).value();
             }
 
             std::vector<std::unique_ptr<detail::EngineRuntime>> shards;
@@ -96,17 +118,20 @@ public:
                 if (!created.ok()) return created.status();
                 shards.push_back(std::move(created).value());
             }
-            return ShardedEngine{std::move(shards)};
+            return ShardedEngine{std::move(shards), std::move(handshake_shard)};
         } catch (...) {
             return Status{ErrorCode::capacity_exceeded};
         }
     }
 
     [[nodiscard]] std::size_t shard_count() const noexcept { return shards_.size(); }
+    [[nodiscard]] bool has_isolated_handshake_shard() const noexcept { return handshake_shard_ != nullptr; }
 
     [[nodiscard]] std::size_t session_shard(std::string_view session_name) const noexcept {
-        const auto it = session_to_shard_.find(std::string{session_name});
-        return it == session_to_shard_.end() ? auto_shard : it->second;
+        if (!map_mutex_) return auto_shard;
+        std::lock_guard lock(*map_mutex_);
+        const auto it = sessions_.find(std::string{session_name});
+        return it == sessions_.end() ? auto_shard : it->second.shard;
     }
 
     // Callback registrations are replicated across all shards. Individual sessions are strictly
@@ -233,6 +258,9 @@ public:
         try {
             if (!detail::callback_is_present(callback)) return {ErrorCode::invalid_config};
             auto fn = std::forward<Callback>(callback);
+            if (handshake_shard_) {
+                if (const auto st = handshake_shard_->on_error(fn); !st.ok()) return st;
+            }
             for (auto& shard : shards_) {
                 if (const auto st = shard->on_error(fn); !st.ok()) return st;
             }
@@ -242,10 +270,20 @@ public:
         }
     }
 
-    // Bind a shared listening socket on Shard 0 and register handoff listeners on Shards 1..K-1.
+    // Bind a shared listening socket on the handshake isolation shard (when enabled) or Shard 0,
+    // and register handoff listeners on all remaining trading shards.
     [[nodiscard]] Result<ListenerHandle> add_listener(ListenerConfig config) noexcept {
         if (shards_.empty()) return Status{ErrorCode::invalid_config};
         try {
+            if (handshake_shard_) {
+                auto primary = handshake_shard_->add_listener(config);
+                if (!primary.ok()) return primary.status();
+                for (std::size_t i = 0; i < shards_.size(); ++i) {
+                    const auto handoff = shards_[i]->add_handoff_listener(config);
+                    if (!handoff.ok()) return handoff.status();
+                }
+                return primary;
+            }
             auto primary = shards_[0]->add_listener(config);
             if (!primary.ok()) return primary.status();
             for (std::size_t i = 1; i < shards_.size(); ++i) {
@@ -258,33 +296,44 @@ public:
         }
     }
 
+    // Safe both before run() and dynamically at runtime without restarting shards.
     [[nodiscard]] Result<SessionHandle> add_initiator(InitiatorConfig config,
         std::size_t shard_index = auto_shard) noexcept {
-        if (shards_.empty()) return Status{ErrorCode::invalid_config};
-        const std::size_t target = (shard_index == auto_shard)
-            ? (next_rr_shard_++ % shards_.size()) : shard_index;
-        if (target >= shards_.size()) return Status{ErrorCode::invalid_config};
+        if (shards_.empty() || !map_mutex_) return Status{ErrorCode::invalid_config};
         try {
-            if (session_to_shard_.contains(config.name)) return Status{ErrorCode::invalid_config};
+            std::size_t target = shard_index;
             const std::string name = config.name;
+            {
+                std::lock_guard lock(*map_mutex_);
+                if (sessions_.contains(name)) return Status{ErrorCode::invalid_config};
+                if (target == auto_shard) target = next_rr_shard_++ % shards_.size();
+            }
+            if (target >= shards_.size()) return Status{ErrorCode::invalid_config};
             auto handle = shards_[target]->add_initiator(std::move(config));
             if (!handle.ok()) return handle.status();
-            session_to_shard_.emplace(name, target);
+            {
+                std::lock_guard lock(*map_mutex_);
+                sessions_.emplace(name, SessionMeta{target, false, {}, FixVersion::fix44, {}, {}});
+            }
             return handle;
         } catch (...) {
             return Status{ErrorCode::capacity_exceeded};
         }
     }
 
+    // Safe both before run() and dynamically at runtime without restarting shards.
     [[nodiscard]] Result<SessionHandle> add_acceptor(AcceptorConfig config,
         std::size_t shard_index = auto_shard) noexcept {
-        if (shards_.empty()) return Status{ErrorCode::invalid_config};
-        const std::size_t target = (shard_index == auto_shard)
-            ? (next_rr_shard_++ % shards_.size()) : shard_index;
-        if (target >= shards_.size()) return Status{ErrorCode::invalid_config};
+        if (shards_.empty() || !map_mutex_) return Status{ErrorCode::invalid_config};
         try {
-            if (session_to_shard_.contains(config.name)) return Status{ErrorCode::invalid_config};
+            std::size_t target = shard_index;
             const std::string name = config.name;
+            {
+                std::lock_guard lock(*map_mutex_);
+                if (sessions_.contains(name)) return Status{ErrorCode::invalid_config};
+                if (target == auto_shard) target = next_rr_shard_++ % shards_.size();
+            }
+            if (target >= shards_.size()) return Status{ErrorCode::invalid_config};
             const std::string listener_name = config.listener;
             const FixVersion version = config.settings.version;
             const std::string local_comp = config.local_comp_id;
@@ -293,36 +342,95 @@ public:
             const WireHints route_wire_hints = config.settings.schema_wire_hints;
             auto handle = shards_[target]->add_acceptor(std::move(config));
             if (!handle.ok()) return handle.status();
-            if (target != 0) {
-                const auto routed = shards_[0]->register_remote_acceptor_route(
+            const bool needs_remote_route = (handshake_shard_ != nullptr) || (target != 0);
+            if (needs_remote_route) {
+                auto& owner = handshake_shard_ ? *handshake_shard_ : *shards_[0];
+                const auto routed = owner.register_remote_acceptor_route(
                     listener_name, version, local_comp, remote_comp, shards_[target].get(),
                     verify_checksum, route_wire_hints);
-                if (!routed.ok()) return routed;
+                if (!routed.ok()) {
+                    (void)shards_[target]->remove_session(name);
+                    return routed;
+                }
             }
-            session_to_shard_.emplace(name, target);
+            {
+                std::lock_guard lock(*map_mutex_);
+                sessions_.emplace(name, SessionMeta{target, true, listener_name, version, local_comp, remote_comp});
+            }
             return handle;
         } catch (...) {
             return Status{ErrorCode::capacity_exceeded};
         }
     }
 
+    // Dynamically remove an initiator or acceptor session (before run() or at runtime).
+    [[nodiscard]] Status remove_session(std::string_view session_name) noexcept {
+        if (shards_.empty() || !map_mutex_) return Status{ErrorCode::invalid_config};
+        try {
+            SessionMeta meta{};
+            {
+                std::lock_guard lock(*map_mutex_);
+                const auto it = sessions_.find(std::string{session_name});
+                if (it == sessions_.end()) return Status{ErrorCode::invalid_value};
+                meta = it->second;
+            }
+            if (meta.shard >= shards_.size()) return Status{ErrorCode::invalid_value};
+            if (meta.is_acceptor && (handshake_shard_ != nullptr || meta.shard != 0)) {
+                auto& owner = handshake_shard_ ? *handshake_shard_ : *shards_[0];
+                (void)owner.unregister_remote_acceptor_route(
+                    meta.listener, meta.version, meta.local_comp_id, meta.remote_comp_id);
+            }
+            const auto st = shards_[meta.shard]->remove_session(session_name);
+            if (st.ok()) {
+                std::lock_guard lock(*map_mutex_);
+                sessions_.erase(std::string{session_name});
+            }
+            return st;
+        } catch (...) {
+            return Status{ErrorCode::capacity_exceeded};
+        }
+    }
+
+    [[nodiscard]] Status activate_session(std::string_view session_name) noexcept {
+        const std::size_t shard = session_shard(session_name);
+        if (shard == auto_shard || shard >= shards_.size()) return Status{ErrorCode::invalid_value};
+        return shards_[shard]->activate_session(session_name);
+    }
+
+    [[nodiscard]] Status deactivate_session(std::string_view session_name,
+        std::string_view reason = {}) noexcept {
+        const std::size_t shard = session_shard(session_name);
+        if (shard == auto_shard || shard >= shards_.size()) return Status{ErrorCode::invalid_value};
+        return shards_[shard]->deactivate_session(session_name, reason);
+    }
+
     [[nodiscard]] Status validate() const noexcept {
+        if (handshake_shard_) {
+            if (const auto st = handshake_shard_->validate(); !st.ok()) return st;
+        }
         for (const auto& shard : shards_) {
             if (const auto st = shard->validate(); !st.ok()) return st;
         }
         return Status::success();
     }
 
-    // Runs Shards 1..K-1 on dedicated OS threads (pinned to cpu_cores[i] if configured)
+    // Runs Shards 1..K-1 (plus optional isolated handshake shard) on dedicated OS threads
     // and runs Shard 0 on the calling thread until request_stop() or a fatal shard error.
     [[nodiscard]] Status run() noexcept {
         if (shards_.empty()) return Status{ErrorCode::invalid_config};
         try {
             const std::size_t k = shards_.size();
-            std::vector<Status> results(k, Status::success());
+            const bool has_hs = (handshake_shard_ != nullptr);
+            std::vector<Status> results(k + (has_hs ? 1U : 0U), Status::success());
             std::vector<std::thread> workers;
-            workers.reserve(k > 0 ? k - 1 : 0);
+            workers.reserve((k > 0 ? k - 1 : 0) + (has_hs ? 1U : 0U));
 
+            if (has_hs) {
+                workers.emplace_back([this, k, &results] {
+                    results[k] = handshake_shard_->run();
+                    if (!results[k].ok()) request_stop();
+                });
+            }
             for (std::size_t i = 1; i < k; ++i) {
                 workers.emplace_back([this, i, &results] {
                     results[i] = shards_[i]->run();
@@ -345,12 +453,14 @@ public:
     }
 
     void request_stop() noexcept {
+        if (handshake_shard_) handshake_shard_->request_stop();
         for (auto& shard : shards_) {
             if (shard) shard->request_stop();
         }
     }
 
     [[nodiscard]] bool running() const noexcept {
+        if (handshake_shard_ && handshake_shard_->running()) return true;
         for (const auto& shard : shards_) {
             if (shard && shard->running()) return true;
         }
@@ -393,11 +503,11 @@ public:
 
     [[nodiscard]] Result<TcpEndpoint> listener_endpoint(std::string_view name) const noexcept {
         if (shards_.empty()) return Status{ErrorCode::invalid_value};
-        return shards_[0]->listener_endpoint(name);
+        return (handshake_shard_ ? handshake_shard_ : shards_[0])->listener_endpoint(name);
     }
 
     [[nodiscard]] std::uint64_t dropped_diagnostics() const noexcept {
-        std::uint64_t total = 0;
+        std::uint64_t total = handshake_shard_ ? handshake_shard_->dropped_diagnostics() : 0;
         for (const auto& shard : shards_) {
             if (shard) total += shard->dropped_diagnostics();
         }
@@ -405,11 +515,25 @@ public:
     }
 
 private:
-    explicit ShardedEngine(std::vector<std::unique_ptr<detail::EngineRuntime>> shards) noexcept
-        : shards_(std::move(shards)) {}
+    struct SessionMeta {
+        std::size_t shard{};
+        bool is_acceptor{};
+        std::string listener;
+        FixVersion version{FixVersion::fix44};
+        std::string local_comp_id;
+        std::string remote_comp_id;
+    };
+
+    ShardedEngine(std::vector<std::unique_ptr<detail::EngineRuntime>> shards,
+                  std::unique_ptr<detail::EngineRuntime> handshake_shard) noexcept
+        : shards_(std::move(shards)),
+          handshake_shard_(std::move(handshake_shard)),
+          map_mutex_(std::make_unique<std::mutex>()) {}
 
     std::vector<std::unique_ptr<detail::EngineRuntime>> shards_{};
-    std::unordered_map<std::string, std::size_t> session_to_shard_{};
+    std::unique_ptr<detail::EngineRuntime> handshake_shard_{};
+    mutable std::unique_ptr<std::mutex> map_mutex_{};
+    std::unordered_map<std::string, SessionMeta> sessions_{};
     std::size_t next_rr_shard_{0};
 };
 

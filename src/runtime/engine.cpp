@@ -26,6 +26,8 @@
 #include <utility>
 #include <vector>
 
+#include <arpa/inet.h>
+#include <netinet/in.h>
 #include <sys/eventfd.h>
 #include <unistd.h>
 
@@ -1420,6 +1422,7 @@ struct SessionControl {
     std::atomic<bool> read_paused{false};
     std::atomic<std::size_t> active_endpoint_index{0};
     std::atomic<std::uint64_t> unexpected_fields{0};
+    std::atomic<bool> deactivated{false};
     TelemetrySessionSlot* telemetry_slot{nullptr};
     bool prestart_admin_reset{};
     std::string prestart_admin_reset_reason;
@@ -1559,13 +1562,13 @@ struct EngineRuntime::Impl {
             return ManagedListener{std::move(bound).value()};
         }
 
-        [[nodiscard]] Result<ManagedStream> accept() noexcept {
+        [[nodiscard]] Result<ManagedStream> accept(PeerAddress* peer_out = nullptr) noexcept {
             if (backend_ != nullptr) {
-                auto accepted = backend_->accept(handle_);
+                auto accepted = backend_->accept(handle_, peer_out);
                 if (!accepted.ok()) return accepted.status();
                 return ManagedStream{backend_, accepted.value()};
             }
-            auto accepted = posix_.accept();
+            auto accepted = posix_.accept(peer_out);
             if (!accepted.ok()) return accepted.status();
             return ManagedStream{std::move(accepted).value()};
         }
@@ -1598,6 +1601,51 @@ struct EngineRuntime::Impl {
         int handle_{-1};
     };
 
+    struct CidrRule {
+        std::uint8_t family{0};
+        std::array<std::uint8_t, 16> network{};
+        std::uint8_t prefix_len{0};
+    };
+
+    struct TokenBucket {
+        std::uint64_t tokens_milli{0};
+        std::uint64_t last_ms{0};
+        bool initialized{false};
+
+        [[nodiscard]] bool try_consume(std::uint32_t rate_per_sec, std::uint32_t burst,
+                                       std::uint64_t now_ms) noexcept {
+            if (rate_per_sec == 0) return true;
+            const std::uint64_t cap = static_cast<std::uint64_t>(burst == 0 ? rate_per_sec : burst) * 1000ULL;
+            if (!initialized) {
+                initialized = true;
+                tokens_milli = cap;
+                last_ms = now_ms;
+            } else if (now_ms > last_ms) {
+                const std::uint64_t elapsed = now_ms - last_ms;
+                const std::uint64_t refill = (elapsed > cap / rate_per_sec + 1U)
+                    ? cap : static_cast<std::uint64_t>(rate_per_sec) * elapsed;
+                tokens_milli = std::min(cap, tokens_milli + refill);
+                last_ms = now_ms;
+            }
+            if (tokens_milli < 1000ULL) return false;
+            tokens_milli -= 1000ULL;
+            return true;
+        }
+    };
+
+    struct PerIpBucketEntry {
+        std::uint8_t family{0};
+        std::array<std::uint8_t, 16> addr{};
+        TokenBucket bucket{};
+    };
+
+    struct AcceptFilterState {
+        std::vector<CidrRule> allowlist{};
+        TokenBucket global_bucket{};
+        std::vector<PerIpBucketEntry> per_ip_buckets{};
+        static constexpr std::size_t kMaxPerIpBuckets = 4096;
+    };
+
     struct Listener {
         ListenerConfig config;
         std::optional<ManagedListener> socket;
@@ -1606,6 +1654,7 @@ struct EngineRuntime::Impl {
         std::uint64_t accept_backoff_until{};
         IoTag io_tag{make_tag(TargetKind::listener)};
         bool handoff_only{false};
+        AcceptFilterState filter{};
     };
 
     struct RemoteRoute {
@@ -1642,6 +1691,13 @@ struct EngineRuntime::Impl {
         reconnect,
         sequence_reset,
         adjust_sequences,
+        add_initiator,
+        add_acceptor,
+        remove_session,
+        activate_session,
+        deactivate_session,
+        register_remote_route,
+        unregister_remote_route,
     };
 
     struct AdminReply {
@@ -1649,6 +1705,7 @@ struct EngineRuntime::Impl {
         std::condition_variable cv;
         bool done{false};
         Status status{};
+        std::optional<SessionHandle> handle{};
     };
 
     struct AdminCommand {
@@ -1657,6 +1714,10 @@ struct EngineRuntime::Impl {
         std::string reason;
         std::uint64_t next_inbound{0};
         std::uint64_t next_outbound{0};
+        std::optional<InitiatorConfig> initiator_config{};
+        std::optional<AcceptorConfig> acceptor_config{};
+        std::string route_listener_name;
+        RemoteRoute remote_route{};
         std::shared_ptr<AdminReply> reply;
     };
 
@@ -2089,7 +2150,10 @@ struct EngineRuntime::Impl {
             config.sender_receipt_capacity, config.max_frame_bytes,
             config.max_producer_lanes_per_session, life, wake_control,
             settings.version, settings.emit_last_processed_seq, max_pending_age_ms);
-        sessions.push_back(control);
+        {
+            std::lock_guard lock(sessions_mutex);
+            sessions.push_back(control);
+        }
         return control;
     }
 
@@ -3165,7 +3229,9 @@ struct EngineRuntime::Impl {
 
     [[nodiscard]] Status begin_connect(Peer& peer, std::uint64_t now) noexcept {
         if (!peer.initiator || peer.connection != Connection::disconnected ||
-            peer.closed || peer.disabled || now < peer.reconnect_at) return Status::success();
+            peer.closed || peer.disabled ||
+            (peer.session && peer.session->deactivated.load(std::memory_order_acquire)) ||
+            now < peer.reconnect_at) return Status::success();
         if (peer.failover.exhausted()) {
             peer.disabled = true;
             if (peer.session) peer.session->state.store(SessionState::failed, std::memory_order_release);
@@ -3409,13 +3475,204 @@ struct EngineRuntime::Impl {
         }
     }
 
+    [[nodiscard]] static bool parse_cidr_rule(std::string_view text, CidrRule& out) noexcept {
+        if (text.empty() || text.size() > 64 || text.find('\0') != std::string_view::npos) return false;
+        const std::size_t slash = text.find('/');
+        const std::string_view ip_part = slash == std::string_view::npos ? text : text.substr(0, slash);
+        if (ip_part.empty() || ip_part.size() >= INET6_ADDRSTRLEN) return false;
+        std::array<char, INET6_ADDRSTRLEN> ip_buf{};
+        std::memcpy(ip_buf.data(), ip_part.data(), ip_part.size());
+
+        out = CidrRule{};
+        std::uint8_t max_bits = 0;
+        if (::inet_pton(AF_INET, ip_buf.data(), out.network.data()) == 1) {
+            out.family = AF_INET;
+            max_bits = 32;
+        } else if (::inet_pton(AF_INET6, ip_buf.data(), out.network.data()) == 1) {
+            out.family = AF_INET6;
+            max_bits = 128;
+        } else {
+            return false;
+        }
+
+        std::uint8_t prefix = max_bits;
+        if (slash != std::string_view::npos) {
+            const std::string_view pfx_part = text.substr(slash + 1);
+            if (pfx_part.empty() || pfx_part.size() > 3) return false;
+            unsigned val = 0;
+            for (const char ch : pfx_part) {
+                if (ch < '0' || ch > '9') return false;
+                val = val * 10U + static_cast<unsigned>(ch - '0');
+            }
+            if (val > max_bits) return false;
+            prefix = static_cast<std::uint8_t>(val);
+        }
+        out.prefix_len = prefix;
+
+        // Zero host bits beyond prefix_len so matching is pure masked equality.
+        const std::size_t addr_bytes = max_bits / 8U;
+        const std::size_t full_bytes = prefix / 8U;
+        const std::uint8_t rem_bits = static_cast<std::uint8_t>(prefix % 8U);
+        if (full_bytes < addr_bytes) {
+            if (rem_bits != 0) {
+                const std::uint8_t mask = static_cast<std::uint8_t>(0xFFU << (8U - rem_bits));
+                out.network[full_bytes] &= mask;
+                for (std::size_t i = full_bytes + 1; i < addr_bytes; ++i) out.network[i] = 0;
+            } else {
+                for (std::size_t i = full_bytes; i < addr_bytes; ++i) out.network[i] = 0;
+            }
+        }
+        return true;
+    }
+
+    [[nodiscard]] static Status compile_accept_filter(const AcceptFilterConfig& cfg,
+                                                      AcceptFilterState& out) noexcept {
+        try {
+            out = AcceptFilterState{};
+            if (cfg.ip_allowlist.size() > 1024) return Status{ErrorCode::invalid_config};
+            out.allowlist.reserve(cfg.ip_allowlist.size());
+            for (const auto& entry : cfg.ip_allowlist) {
+                CidrRule rule{};
+                if (!parse_cidr_rule(entry, rule)) return Status{ErrorCode::invalid_config};
+                out.allowlist.push_back(rule);
+            }
+            return Status::success();
+        } catch (...) {
+            return Status{ErrorCode::capacity_exceeded};
+        }
+    }
+
+    [[nodiscard]] static bool is_ipv4_mapped_v6(const std::array<std::uint8_t, 16>& b) noexcept {
+        for (std::size_t i = 0; i < 10; ++i) if (b[i] != 0) return false;
+        return b[10] == 0xFFU && b[11] == 0xFFU;
+    }
+
+    [[nodiscard]] static bool matches_cidr(const PeerAddress& peer, const CidrRule& rule) noexcept {
+        const std::uint8_t* addr_ptr = nullptr;
+        std::size_t addr_bytes = 0;
+        if (rule.family == AF_INET) {
+            if (peer.family == AF_INET) {
+                addr_ptr = peer.bytes.data();
+                addr_bytes = 4;
+            } else if (peer.family == AF_INET6 && is_ipv4_mapped_v6(peer.bytes)) {
+                addr_ptr = peer.bytes.data() + 12;
+                addr_bytes = 4;
+            } else {
+                return false;
+            }
+        } else if (rule.family == AF_INET6 && peer.family == AF_INET6) {
+            addr_ptr = peer.bytes.data();
+            addr_bytes = 16;
+        } else {
+            return false;
+        }
+        const std::size_t full_bytes = rule.prefix_len / 8U;
+        const std::uint8_t rem_bits = static_cast<std::uint8_t>(rule.prefix_len % 8U);
+        for (std::size_t i = 0; i < full_bytes && i < addr_bytes; ++i) {
+            if (addr_ptr[i] != rule.network[i]) return false;
+        }
+        if (rem_bits != 0 && full_bytes < addr_bytes) {
+            const std::uint8_t mask = static_cast<std::uint8_t>(0xFFU << (8U - rem_bits));
+            if ((addr_ptr[full_bytes] & mask) != rule.network[full_bytes]) return false;
+        }
+        return true;
+    }
+
+    [[nodiscard]] static Status evaluate_accept_filter(Listener& listener,
+                                                       const PeerAddress& peer,
+                                                       std::uint64_t now) noexcept {
+        const auto& cfg = listener.config.accept_filter;
+        auto& st = listener.filter;
+        // 1. Pre-parsed IP/CIDR allowlist check (zero alloc, ~ns bitmask match).
+        if (!st.allowlist.empty()) {
+            bool allowed = false;
+            for (const auto& rule : st.allowlist) {
+                if (matches_cidr(peer, rule)) {
+                    allowed = true;
+                    break;
+                }
+            }
+            if (!allowed) return Status{ErrorCode::access_denied};
+        }
+        // 2. Global listener connection rate limit.
+        if (cfg.max_connections_per_sec != 0 &&
+            !st.global_bucket.try_consume(cfg.max_connections_per_sec, cfg.burst_size, now)) {
+            return Status{ErrorCode::rate_limited};
+        }
+        // 3. Per-source-IP connection rate limit (bounded table prevents spoofed-IP OOM).
+        if (cfg.per_ip_max_connections_per_sec != 0 && peer.family != 0) {
+            std::uint8_t norm_family = peer.family;
+            std::array<std::uint8_t, 16> norm_addr{};
+            if (peer.family == AF_INET) {
+                std::memcpy(norm_addr.data(), peer.bytes.data(), 4);
+            } else if (peer.family == AF_INET6 && is_ipv4_mapped_v6(peer.bytes)) {
+                norm_family = AF_INET;
+                std::memcpy(norm_addr.data(), peer.bytes.data() + 12, 4);
+            } else {
+                norm_addr = peer.bytes;
+            }
+            PerIpBucketEntry* entry = nullptr;
+            std::size_t oldest_idx = 0;
+            std::uint64_t oldest_ms = std::numeric_limits<std::uint64_t>::max();
+            for (std::size_t i = 0; i < st.per_ip_buckets.size(); ++i) {
+                auto& b = st.per_ip_buckets[i];
+                if (b.family == norm_family && b.addr == norm_addr) {
+                    entry = &b;
+                    break;
+                }
+                if (b.bucket.last_ms < oldest_ms) {
+                    oldest_ms = b.bucket.last_ms;
+                    oldest_idx = i;
+                }
+            }
+            if (entry == nullptr) {
+                try {
+                    if (st.per_ip_buckets.size() < AcceptFilterState::kMaxPerIpBuckets) {
+                        st.per_ip_buckets.push_back(PerIpBucketEntry{norm_family, norm_addr, {}});
+                        entry = &st.per_ip_buckets.back();
+                    } else {
+                        st.per_ip_buckets[oldest_idx] = PerIpBucketEntry{norm_family, norm_addr, {}};
+                        entry = &st.per_ip_buckets[oldest_idx];
+                    }
+                } catch (...) {
+                    return Status{ErrorCode::rate_limited};
+                }
+            }
+            if (!entry->bucket.try_consume(cfg.per_ip_max_connections_per_sec,
+                                           cfg.per_ip_burst_size, now)) {
+                return Status{ErrorCode::rate_limited};
+            }
+        }
+        // 4. Optional custom user filter hook before TLS handshake or buffer allocation.
+        if (cfg.custom_filter) {
+            char ip_text[INET6_ADDRSTRLEN]{};
+            if (peer.family == AF_INET) {
+                (void)::inet_ntop(AF_INET, peer.bytes.data(), ip_text, sizeof(ip_text));
+            } else if (peer.family == AF_INET6) {
+                if (is_ipv4_mapped_v6(peer.bytes)) {
+                    (void)::inet_ntop(AF_INET, peer.bytes.data() + 12, ip_text, sizeof(ip_text));
+                } else {
+                    (void)::inet_ntop(AF_INET6, peer.bytes.data(), ip_text, sizeof(ip_text));
+                }
+            }
+            try {
+                const Status custom_st = cfg.custom_filter(std::string_view{ip_text}, peer.port);
+                if (!custom_st.ok()) return custom_st;
+            } catch (...) {
+                return Status{ErrorCode::access_denied};
+            }
+        }
+        return Status::success();
+    }
+
     [[nodiscard]] Status start_accepts(Listener& listener, std::size_t listener_index,
                                       std::uint64_t now) noexcept {
         if (listener.accept_backoff_until != 0 && now < listener.accept_backoff_until)
             return Status::success();
         listener.accept_backoff_until = 0;
         for (std::size_t count = 0; count < 16; ++count) {
-            auto accepted = listener.socket->accept();
+            PeerAddress peer_addr{};
+            auto accepted = listener.socket->accept(&peer_addr);
             if (!accepted.ok()) {
                 if (accepted.status().code == ErrorCode::need_more) return Status::success();
                 if (accepted.status().code == ErrorCode::io_error &&
@@ -3425,6 +3682,12 @@ struct EngineRuntime::Impl {
                 }
                 report_error(listener.config.name, accepted.status());
                 return accepted.status();
+            }
+            // Apply IP/CIDR allowlist, rate limits, and custom accept filter BEFORE
+            // pending slot consumption, TLS handshake, or receive buffer allocation.
+            if (const auto admitted = evaluate_accept_filter(listener, peer_addr, now); !admitted.ok()) {
+                report_error(listener.config.name, admitted);
+                continue; // RAII accepted stream closes immediately here.
             }
             if (pending.size() >= config.max_pending_connections)
                 continue; // The RAII accepted stream closes here.
@@ -3565,6 +3828,8 @@ struct EngineRuntime::Impl {
             const auto authenticated = authenticate_logon(acceptor.config.settings.authentication,
                 message, source.tls && source.tls->handshake_complete());
             if (!authenticated.ok()) return authenticated;
+            if (acceptor.session->deactivated.load(std::memory_order_acquire))
+                return {ErrorCode::not_ready};
             if (acceptor.session->state.load(std::memory_order_acquire) == SessionState::failed)
                 return {ErrorCode::not_ready};
             if (acceptor.active != nullptr && !acceptor.active->closed) {
@@ -4483,7 +4748,310 @@ struct EngineRuntime::Impl {
         return st;
     }
 
-    [[nodiscard]] Status execute_admin_command(const AdminCommand& cmd, std::uint64_t now) noexcept {
+    [[nodiscard]] Result<SessionHandle> add_initiator_impl(InitiatorConfig cfg,
+                                                           bool running_now) noexcept {
+        if (!plain_identifier(cfg.name, 128) ||
+            !plain_identifier(cfg.sender_comp_id, 64) ||
+            !plain_identifier(cfg.target_comp_id, 64) ||
+            cfg.sender_comp_id == cfg.target_comp_id ||
+            !cfg.connection_strategy.validate().ok() ||
+            cfg.endpoints.size() > 16 ||
+            initiators.size() + acceptors.size() >= config.max_sessions)
+            return Status{ErrorCode::invalid_config};
+        if (!cfg.socket_options.local_bind_ip.empty() &&
+            !is_numeric_host(cfg.socket_options.local_bind_ip, true))
+            return Status{ErrorCode::invalid_config};
+        if (cfg.tls.enabled && io_backend && io_backend->uses_custom_transport())
+            return Status{ErrorCode::unsupported};
+        if (cfg.endpoints.empty()) {
+            if (!is_numeric_host(cfg.endpoint.host) || cfg.endpoint.port == 0)
+                return Status{ErrorCode::invalid_config};
+        } else {
+            for (const auto& ep : cfg.endpoints) {
+                if (!is_numeric_host(ep.host) || ep.port == 0)
+                    return Status{ErrorCode::invalid_config};
+            }
+        }
+        if (running_now) {
+            if (const auto valid_settings = validate_session_settings(cfg.settings, false, cfg.tls.enabled);
+                !valid_settings.ok())
+                return valid_settings;
+            if (cfg.settings.flow_control &&
+                (cfg.settings.flow_control->max_pending_bytes < config.max_frame_bytes * 3 ||
+                 cfg.settings.flow_control->max_pending_inbound_bytes < config.max_frame_bytes))
+                return Status{ErrorCode::invalid_config};
+        }
+        for (const auto& current : initiators)
+            if (current.name == cfg.name ||
+                (current.sender_comp_id == cfg.sender_comp_id &&
+                 current.target_comp_id == cfg.target_comp_id &&
+                 same_identity_options(current.settings, cfg.settings)))
+                return Status{ErrorCode::invalid_config};
+        for (const auto& current : acceptors)
+            if (current.config.name == cfg.name ||
+                (current.config.local_comp_id == cfg.sender_comp_id &&
+                 current.config.remote_comp_id == cfg.target_comp_id &&
+                 same_identity_options(current.config.settings, cfg.settings)))
+                return Status{ErrorCode::invalid_config};
+        try {
+            const auto name = cfg.name;
+            if (!running_now) {
+                initiators.reserve(initiators.size() + 1);
+                initiator_sessions.reserve(initiator_sessions.size() + 1);
+                auto control = make_session_control(name, cfg.sender_comp_id, cfg.target_comp_id, cfg.settings);
+                initiators.push_back(std::move(cfg));
+                initiator_sessions.push_back(control);
+                return SessionHandle{name, control->sender};
+            }
+
+            // Runtime dynamic addition: prepare Peer & TLS context before mutating vectors.
+            auto peer = std::make_unique<Peer>();
+            peer->initiator = true;
+            peer->name = cfg.name;
+            peer->local_comp_id = cfg.sender_comp_id;
+            peer->remote_comp_id = cfg.target_comp_id;
+            std::vector<TcpEndpoint> eps = cfg.endpoints;
+            if (eps.empty()) eps.push_back(cfg.endpoint);
+            peer->endpoint = eps.front();
+            peer->failover.configure(std::move(eps), cfg.connection_strategy, config.reconnect_delay_ms);
+            peer->socket_options = cfg.socket_options;
+            peer->settings = cfg.settings;
+            peer->last_schedule_window_id = peer->settings.schedule.window_id(current_schedule_time());
+            peer->tls_config = cfg.tls;
+            if (cfg.tls.enabled) {
+                auto context = TlsContext::create(cfg.tls, false);
+                if (!context.ok()) return context.status();
+                peer->tls_context = std::move(context).value();
+            }
+            peer->receive_buffer.reserve(config.max_frame_bytes + read_chunk_size);
+
+            initiators.reserve(initiators.size() + 1);
+            initiator_sessions.reserve(initiator_sessions.size() + 1);
+            peers.reserve(peers.size() + 1);
+            const std::size_t needed_completions =
+                std::max<std::size_t>(64, 1 + listeners.size() + config.max_pending_connections +
+                                          (initiators.size() + acceptors.size() + 1) * 2);
+            if (io_completions.size() < needed_completions) io_completions.resize(needed_completions);
+
+            auto control = make_session_control(name, cfg.sender_comp_id, cfg.target_comp_id, cfg.settings);
+            control->sender->freeze_producer_lanes();
+            if (telemetry && control->telemetry_slot == nullptr) {
+                control->telemetry_slot = telemetry->register_session(
+                    control->name, control->sender->local_comp_id, control->sender->remote_comp_id);
+            }
+            peer->session = control;
+            auto opened = open_driver(*peer, SessionRole::initiator);
+            if (!opened.ok()) {
+                report_error(peer->name, opened);
+                peer->disabled = true;
+                control->state.store(SessionState::failed, std::memory_order_release);
+            }
+            initiators.push_back(std::move(cfg));
+            initiator_sessions.push_back(control);
+            peers.push_back(std::move(peer));
+            return SessionHandle{name, control->sender};
+        } catch (...) {
+            return Status{ErrorCode::capacity_exceeded};
+        }
+    }
+
+    [[nodiscard]] Result<SessionHandle> add_acceptor_impl(AcceptorConfig cfg,
+                                                          bool running_now) noexcept {
+        if (!plain_identifier(cfg.name, 128) ||
+            !plain_identifier(cfg.local_comp_id, 64) ||
+            !plain_identifier(cfg.remote_comp_id, 64) ||
+            cfg.local_comp_id == cfg.remote_comp_id ||
+            initiators.size() + acceptors.size() >= config.max_sessions)
+            return Status{ErrorCode::invalid_config};
+        std::size_t listener_index = no_index;
+        for (std::size_t i = 0; i < listeners.size(); ++i)
+            if (listeners[i].config.name == cfg.listener) listener_index = i;
+        if (listener_index == no_index) return Status{ErrorCode::invalid_config};
+        if (running_now) {
+            if (const auto valid_settings = validate_session_settings(
+                    cfg.settings, true, listeners[listener_index].config.tls.enabled);
+                !valid_settings.ok())
+                return valid_settings;
+            if (cfg.settings.flow_control &&
+                (cfg.settings.flow_control->max_pending_bytes < config.max_frame_bytes * 3 ||
+                 cfg.settings.flow_control->max_pending_inbound_bytes < config.max_frame_bytes))
+                return Status{ErrorCode::invalid_config};
+        }
+        for (const auto& current : acceptors)
+            if (current.config.name == cfg.name ||
+                (current.config.local_comp_id == cfg.local_comp_id &&
+                 current.config.remote_comp_id == cfg.remote_comp_id &&
+                 (same_identity_options(current.config.settings, cfg.settings) ||
+                  (current.listener_index == listener_index &&
+                   current.config.settings.version == cfg.settings.version))))
+                return Status{ErrorCode::invalid_config};
+        for (const auto& current : initiators)
+            if (current.name == cfg.name ||
+                (current.sender_comp_id == cfg.local_comp_id &&
+                 current.target_comp_id == cfg.remote_comp_id &&
+                 same_identity_options(current.settings, cfg.settings)))
+                return Status{ErrorCode::invalid_config};
+        try {
+            const auto name = cfg.name;
+            acceptors.reserve(acceptors.size() + 1);
+            if (running_now) {
+                const std::size_t needed_completions =
+                    std::max<std::size_t>(64, 1 + listeners.size() + config.max_pending_connections +
+                                              (initiators.size() + acceptors.size() + 1) * 2);
+                if (io_completions.size() < needed_completions) io_completions.resize(needed_completions);
+            }
+            const auto init_win = running_now ? cfg.settings.schedule.window_id(current_schedule_time()) : 0;
+            auto control = make_session_control(name, cfg.local_comp_id, cfg.remote_comp_id, cfg.settings);
+            if (running_now) {
+                control->sender->freeze_producer_lanes();
+                if (telemetry && control->telemetry_slot == nullptr) {
+                    control->telemetry_slot = telemetry->register_session(
+                        control->name, control->sender->local_comp_id, control->sender->remote_comp_id);
+                }
+            }
+            acceptors.push_back(Acceptor{std::move(cfg), listener_index, nullptr, control, init_win, false, {}});
+            return SessionHandle{name, control->sender};
+        } catch (...) {
+            return Status{ErrorCode::capacity_exceeded};
+        }
+    }
+
+    [[nodiscard]] Status remove_session_impl(std::string_view session_name,
+                                             std::uint64_t now, bool running_now) noexcept {
+        for (std::size_t i = 0; i < initiators.size(); ++i) {
+            if (initiators[i].name != session_name) continue;
+            auto ctrl = initiator_sessions[i];
+            if (ctrl && ctrl->sender) ctrl->sender->mark_stopped();
+            if (running_now) {
+                for (auto& p : peers) {
+                    if (p && !p->closed && p->initiator && p->name == session_name) {
+                        if (p->connection != Connection::disconnected) {
+                            drop_peer(*p, Status{ErrorCode::engine_stopped}, now, false);
+                        } else {
+                            cancel_peer_proactor(*p);
+                            io_remove(p->io_tag);
+                            p->driver.reset();
+                        }
+                        p->disabled = true;
+                        p->closed = true;
+                        break;
+                    }
+                }
+            }
+            initiators.erase(initiators.begin() + static_cast<std::ptrdiff_t>(i));
+            initiator_sessions.erase(initiator_sessions.begin() + static_cast<std::ptrdiff_t>(i));
+            {
+                std::lock_guard lock(sessions_mutex);
+                sessions.erase(std::remove_if(sessions.begin(), sessions.end(),
+                    [&](const auto& s) { return s && s->name == session_name; }), sessions.end());
+            }
+            return Status::success();
+        }
+        for (std::size_t i = 0; i < acceptors.size(); ++i) {
+            if (acceptors[i].config.name != session_name) continue;
+            auto ctrl = acceptors[i].session;
+            if (ctrl && ctrl->sender) ctrl->sender->mark_stopped();
+            if (running_now && acceptors[i].active != nullptr && !acceptors[i].active->closed) {
+                Peer* active = acceptors[i].active;
+                active->acceptor_index = no_index;
+                acceptors[i].active = nullptr;
+                drop_peer(*active, Status{ErrorCode::engine_stopped}, now, false);
+                active->closed = true;
+            }
+            // Keep acceptor_index invariant valid across all live acceptor peers.
+            for (auto& p : peers) {
+                if (!p || p->initiator || p->acceptor_index == no_index) continue;
+                if (p->acceptor_index == i) p->acceptor_index = no_index;
+                else if (p->acceptor_index > i) --p->acceptor_index;
+            }
+            acceptors.erase(acceptors.begin() + static_cast<std::ptrdiff_t>(i));
+            {
+                std::lock_guard lock(sessions_mutex);
+                sessions.erase(std::remove_if(sessions.begin(), sessions.end(),
+                    [&](const auto& s) { return s && s->name == session_name; }), sessions.end());
+            }
+            return Status::success();
+        }
+        return Status{ErrorCode::invalid_value};
+    }
+
+    [[nodiscard]] Status register_remote_route_impl(std::string_view listener_name,
+                                                    RemoteRoute route) noexcept {
+        if (route.target == nullptr) return Status{ErrorCode::invalid_config};
+        if (io_backend && io_backend->uses_custom_transport())
+            return Status{ErrorCode::unsupported};
+        std::size_t listener_idx = no_index;
+        for (std::size_t i = 0; i < listeners.size(); ++i) {
+            if (listeners[i].config.name == listener_name) {
+                listener_idx = i;
+                break;
+            }
+        }
+        if (listener_idx == no_index) return Status{ErrorCode::invalid_config};
+        for (const auto& existing : remote_routes) {
+            if (existing.listener_index == listener_idx && existing.version == route.version &&
+                existing.local_comp_id == route.local_comp_id &&
+                existing.remote_comp_id == route.remote_comp_id)
+                return Status{ErrorCode::invalid_config};
+        }
+        try {
+            route.listener_index = listener_idx;
+            remote_routes.push_back(std::move(route));
+            return Status::success();
+        } catch (...) {
+            return Status{ErrorCode::capacity_exceeded};
+        }
+    }
+
+    [[nodiscard]] Status unregister_remote_route_impl(std::string_view listener_name,
+                                                      FixVersion version,
+                                                      std::string_view local_comp_id,
+                                                      std::string_view remote_comp_id) noexcept {
+        std::size_t listener_idx = no_index;
+        for (std::size_t i = 0; i < listeners.size(); ++i) {
+            if (listeners[i].config.name == listener_name) {
+                listener_idx = i;
+                break;
+            }
+        }
+        if (listener_idx == no_index) return Status{ErrorCode::invalid_value};
+        for (auto it = remote_routes.begin(); it != remote_routes.end(); ++it) {
+            if (it->listener_index == listener_idx && it->version == version &&
+                it->local_comp_id == local_comp_id && it->remote_comp_id == remote_comp_id) {
+                remote_routes.erase(it);
+                return Status::success();
+            }
+        }
+        return Status{ErrorCode::invalid_value};
+    }
+
+    [[nodiscard]] Status execute_admin_command(AdminCommand& cmd, std::uint64_t now,
+                                               std::optional<SessionHandle>* out_handle = nullptr) noexcept {
+        if (cmd.kind == AdminCommandKind::add_initiator) {
+            if (!cmd.initiator_config) return Status{ErrorCode::invalid_config};
+            auto res = add_initiator_impl(std::move(*cmd.initiator_config), true);
+            if (!res.ok()) return res.status();
+            if (out_handle != nullptr) out_handle->emplace(std::move(res).value());
+            return Status::success();
+        }
+        if (cmd.kind == AdminCommandKind::add_acceptor) {
+            if (!cmd.acceptor_config) return Status{ErrorCode::invalid_config};
+            auto res = add_acceptor_impl(std::move(*cmd.acceptor_config), true);
+            if (!res.ok()) return res.status();
+            if (out_handle != nullptr) out_handle->emplace(std::move(res).value());
+            return Status::success();
+        }
+        if (cmd.kind == AdminCommandKind::remove_session) {
+            return remove_session_impl(cmd.session_name, now, true);
+        }
+        if (cmd.kind == AdminCommandKind::register_remote_route) {
+            return register_remote_route_impl(cmd.route_listener_name, std::move(cmd.remote_route));
+        }
+        if (cmd.kind == AdminCommandKind::unregister_remote_route) {
+            return unregister_remote_route_impl(cmd.route_listener_name, cmd.remote_route.version,
+                cmd.remote_route.local_comp_id, cmd.remote_route.remote_comp_id);
+        }
+
         Peer* initiator_peer = nullptr;
         Acceptor* target_acceptor = nullptr;
         for (auto& p : peers) {
@@ -4505,6 +5073,57 @@ struct EngineRuntime::Impl {
 
         const auto wall = wall_timestamp();
         switch (cmd.kind) {
+        case AdminCommandKind::activate_session: {
+            if (initiator_peer != nullptr) {
+                if (initiator_peer->session) {
+                    initiator_peer->session->deactivated.store(false, std::memory_order_release);
+                }
+                if (initiator_peer->connection == Connection::disconnected && !initiator_peer->disabled) {
+                    initiator_peer->failover.on_session_active();
+                    initiator_peer->reconnect_at = now;
+                }
+                return Status::success();
+            }
+            if (target_acceptor->session) {
+                target_acceptor->session->deactivated.store(false, std::memory_order_release);
+            }
+            return Status::success();
+        }
+        case AdminCommandKind::deactivate_session: {
+            if (initiator_peer != nullptr) {
+                if (initiator_peer->session) {
+                    initiator_peer->session->deactivated.store(true, std::memory_order_release);
+                }
+                if (initiator_peer->connection == Connection::connected && initiator_peer->driver) {
+                    const auto st = initiator_peer->driver->state();
+                    if (st == SessionState::active || st == SessionState::awaiting_logon) {
+                        (void)initiator_peer->driver->logout(cmd.reason, now,
+                            timestamp_view(wall, initiator_peer->settings.timestamp_precision));
+                        if (initiator_peer->driver->needs_write()) (void)write_peer(*initiator_peer, now);
+                    }
+                } else if (initiator_peer->connection != Connection::disconnected) {
+                    drop_peer(*initiator_peer, Status{ErrorCode::connection_closed}, now, false);
+                }
+                return Status::success();
+            }
+            if (target_acceptor->session) {
+                target_acceptor->session->deactivated.store(true, std::memory_order_release);
+            }
+            if (target_acceptor->active != nullptr && !target_acceptor->active->closed) {
+                auto* active = target_acceptor->active;
+                if (active->connection == Connection::connected && active->driver) {
+                    const auto st = active->driver->state();
+                    if (st == SessionState::active || st == SessionState::awaiting_logon) {
+                        (void)active->driver->logout(cmd.reason, now,
+                            timestamp_view(wall, active->settings.timestamp_precision));
+                        if (active->driver->needs_write()) (void)write_peer(*active, now);
+                    }
+                } else {
+                    drop_peer(*active, Status{ErrorCode::connection_closed}, now, false);
+                }
+            }
+            return Status::success();
+        }
         case AdminCommandKind::logout: {
             Peer* active = initiator_peer != nullptr ? initiator_peer : target_acceptor->active;
             if (active == nullptr || active->closed || active->connection != Connection::connected || !active->driver)
@@ -4615,6 +5234,12 @@ struct EngineRuntime::Impl {
             }
             return st;
         }
+        case AdminCommandKind::add_initiator:
+        case AdminCommandKind::add_acceptor:
+        case AdminCommandKind::remove_session:
+        case AdminCommandKind::register_remote_route:
+        case AdminCommandKind::unregister_remote_route:
+            break;
         }
         return Status{ErrorCode::invalid_value};
     }
@@ -4631,17 +5256,46 @@ struct EngineRuntime::Impl {
             has_admin_commands.store(false, std::memory_order_release);
         }
         for (auto& cmd : batch) {
-            const auto st = execute_admin_command(cmd, now);
+            std::optional<SessionHandle> handle{};
+            const auto st = execute_admin_command(cmd, now, cmd.reply ? &handle : nullptr);
             if (cmd.reply) {
                 {
                     std::lock_guard rlock(cmd.reply->mutex);
                     cmd.reply->status = st;
+                    cmd.reply->handle = std::move(handle);
                     cmd.reply->done = true;
                 }
                 cmd.reply->cv.notify_all();
             } else if (!st.ok()) {
                 report_error(cmd.session_name, st);
             }
+        }
+    }
+
+    [[nodiscard]] Status submit_sync_admin(AdminCommand cmd,
+                                           std::optional<SessionHandle>* out_handle = nullptr) noexcept {
+        try {
+            if (std::this_thread::get_id() == owner_thread) {
+                return execute_admin_command(cmd, monotonic_ms(), out_handle);
+            }
+            auto reply = std::make_shared<AdminReply>();
+            cmd.reply = reply;
+            {
+                std::lock_guard lock(admin_mutex);
+                if (life->load(std::memory_order_acquire) != EngineLife::running)
+                    return Status{ErrorCode::engine_stopped};
+                admin_commands.push_back(std::move(cmd));
+                has_admin_commands.store(true, std::memory_order_release);
+            }
+            wake();
+            std::unique_lock rlock(reply->mutex);
+            reply->cv.wait(rlock, [&] { return reply->done; });
+            if (out_handle != nullptr && reply->handle) {
+                out_handle->emplace(std::move(*reply->handle));
+            }
+            return reply->status;
+        } catch (...) {
+            return Status{ErrorCode::capacity_exceeded};
         }
     }
 
@@ -4979,6 +5633,7 @@ struct EngineRuntime::Impl {
     std::vector<AdminCommand> admin_commands;
     std::atomic<bool> has_admin_commands{false};
     std::vector<Acceptor> acceptors;
+    mutable std::mutex sessions_mutex;
     std::vector<std::shared_ptr<SessionControl>> sessions;
     std::size_t pending_expiry_session_cursor{};
     std::vector<std::unique_ptr<Peer>> peers;
@@ -5106,51 +5761,25 @@ Status EngineRuntime::on_error(EngineErrorCallback callback) noexcept {
 }
 
 Result<SessionHandle> EngineRuntime::add_initiator(InitiatorConfig config) noexcept {
-    if (!impl_ || impl_->has_run.load(std::memory_order_acquire) ||
-        !plain_identifier(config.name, 128) ||
-        !plain_identifier(config.sender_comp_id, 64) ||
-        !plain_identifier(config.target_comp_id, 64) ||
-        config.sender_comp_id == config.target_comp_id ||
-        !config.connection_strategy.validate().ok() ||
-        config.endpoints.size() > 16 ||
-        impl_->initiators.size() + impl_->acceptors.size() >= impl_->config.max_sessions)
-        return Status{ErrorCode::invalid_config};
-    if (!config.socket_options.local_bind_ip.empty() &&
-        !is_numeric_host(config.socket_options.local_bind_ip, true))
-        return Status{ErrorCode::invalid_config};
-    if (config.tls.enabled && impl_->io_backend && impl_->io_backend->uses_custom_transport())
-        return Status{ErrorCode::unsupported};
-    if (config.endpoints.empty()) {
-        if (!is_numeric_host(config.endpoint.host) || config.endpoint.port == 0)
-            return Status{ErrorCode::invalid_config};
-    } else {
-        for (const auto& ep : config.endpoints) {
-            if (!is_numeric_host(ep.host) || ep.port == 0)
-                return Status{ErrorCode::invalid_config};
-        }
+    if (!impl_) return Status{ErrorCode::invalid_config};
+    const auto current_life = impl_->life->load(std::memory_order_acquire);
+    if (!impl_->has_run.load(std::memory_order_acquire)) {
+        return impl_->add_initiator_impl(std::move(config), false);
     }
-    for (const auto& current : impl_->initiators)
-        if (current.name == config.name ||
-            (current.sender_comp_id == config.sender_comp_id &&
-             current.target_comp_id == config.target_comp_id &&
-             same_identity_options(current.settings, config.settings)))
-            return Status{ErrorCode::invalid_config};
-    for (const auto& current : impl_->acceptors)
-        if (current.config.name == config.name ||
-            (current.config.local_comp_id == config.sender_comp_id &&
-             current.config.remote_comp_id == config.target_comp_id &&
-             same_identity_options(current.config.settings, config.settings)))
-            return Status{ErrorCode::invalid_config};
+    if (current_life != EngineLife::running) return Status{ErrorCode::engine_stopped};
     try {
-        const auto name = config.name;
-        impl_->initiators.reserve(impl_->initiators.size() + 1);
-        impl_->initiator_sessions.reserve(impl_->initiator_sessions.size() + 1);
-        impl_->sessions.reserve(impl_->sessions.size() + 1);
-        auto control = impl_->make_session_control(name, config.sender_comp_id, config.target_comp_id, config.settings);
-        impl_->initiators.push_back(std::move(config));
-        impl_->initiator_sessions.push_back(control);
-        return SessionHandle{name, control->sender};
-    } catch (...) { return Status{ErrorCode::capacity_exceeded}; }
+        Impl::AdminCommand cmd{};
+        cmd.kind = Impl::AdminCommandKind::add_initiator;
+        cmd.session_name = config.name;
+        cmd.initiator_config = std::move(config);
+        std::optional<SessionHandle> handle{};
+        const auto st = impl_->submit_sync_admin(std::move(cmd), &handle);
+        if (!st.ok()) return st;
+        if (!handle) return Status{ErrorCode::io_error};
+        return std::move(*handle);
+    } catch (...) {
+        return Status{ErrorCode::capacity_exceeded};
+    }
 }
 
 Result<ListenerHandle> EngineRuntime::add_listener(ListenerConfig config) noexcept {
@@ -5165,10 +5794,14 @@ Result<ListenerHandle> EngineRuntime::add_listener(ListenerConfig config) noexce
         return Status{ErrorCode::unsupported};
     for (const auto& listener : impl_->listeners)
         if (listener.config.name == config.name) return Status{ErrorCode::invalid_config};
+    Impl::AcceptFilterState compiled_filter{};
+    if (const auto st = Impl::compile_accept_filter(config.accept_filter, compiled_filter); !st.ok())
+        return st;
     try {
         const auto name = config.name;
         Impl::Listener listener;
         listener.config = std::move(config);
+        listener.filter = std::move(compiled_filter);
         impl_->listeners.push_back(std::move(listener));
         return ListenerHandle{name};
     } catch (...) { return Status{ErrorCode::capacity_exceeded}; }
@@ -5186,11 +5819,15 @@ Result<ListenerHandle> EngineRuntime::add_handoff_listener(ListenerConfig config
         return Status{ErrorCode::unsupported};
     for (const auto& listener : impl_->listeners)
         if (listener.config.name == config.name) return Status{ErrorCode::invalid_config};
+    Impl::AcceptFilterState compiled_filter{};
+    if (const auto st = Impl::compile_accept_filter(config.accept_filter, compiled_filter); !st.ok())
+        return st;
     try {
         const auto name = config.name;
         Impl::Listener listener;
         listener.config = std::move(config);
         listener.handoff_only = true;
+        listener.filter = std::move(compiled_filter);
         impl_->listeners.push_back(std::move(listener));
         return ListenerHandle{name};
     } catch (...) { return Status{ErrorCode::capacity_exceeded}; }
@@ -5199,70 +5836,138 @@ Result<ListenerHandle> EngineRuntime::add_handoff_listener(ListenerConfig config
 Status EngineRuntime::register_remote_acceptor_route(std::string_view listener_name,
     FixVersion version, std::string_view local_comp_id, std::string_view remote_comp_id,
     EngineRuntime* target_shard, bool verify_checksum, WireHints route_wire_hints) noexcept {
-    if (!impl_ || impl_->has_run.load(std::memory_order_acquire) || target_shard == nullptr)
-        return Status{ErrorCode::invalid_config};
-    if (impl_->io_backend && impl_->io_backend->uses_custom_transport())
-        return Status{ErrorCode::unsupported};
-    std::size_t listener_idx = no_index;
-    for (std::size_t i = 0; i < impl_->listeners.size(); ++i) {
-        if (impl_->listeners[i].config.name == listener_name) {
-            listener_idx = i;
-            break;
-        }
-    }
-    if (listener_idx == no_index) return Status{ErrorCode::invalid_config};
-    for (const auto& existing : impl_->remote_routes) {
-        if (existing.listener_index == listener_idx && existing.version == version &&
-            existing.local_comp_id == local_comp_id && existing.remote_comp_id == remote_comp_id)
-            return Status{ErrorCode::invalid_config};
-    }
+    if (!impl_ || target_shard == nullptr) return Status{ErrorCode::invalid_config};
     try {
         std::vector<LengthDataPair> pairs(route_wire_hints.length_data_pairs.begin(),
             route_wire_hints.length_data_pairs.end());
-        impl_->remote_routes.push_back(Impl::RemoteRoute{
-            listener_idx, version, std::string{local_comp_id}, std::string{remote_comp_id},
-            target_shard, verify_checksum, std::move(pairs)});
-        return Status::success();
+        Impl::RemoteRoute route{
+            no_index, version, std::string{local_comp_id}, std::string{remote_comp_id},
+            target_shard, verify_checksum, std::move(pairs)};
+        if (!impl_->has_run.load(std::memory_order_acquire)) {
+            return impl_->register_remote_route_impl(listener_name, std::move(route));
+        }
+        if (impl_->life->load(std::memory_order_acquire) != EngineLife::running)
+            return Status{ErrorCode::engine_stopped};
+        Impl::AdminCommand cmd{};
+        cmd.kind = Impl::AdminCommandKind::register_remote_route;
+        cmd.route_listener_name = std::string{listener_name};
+        cmd.remote_route = std::move(route);
+        return impl_->submit_sync_admin(std::move(cmd));
+    } catch (...) {
+        return Status{ErrorCode::capacity_exceeded};
+    }
+}
+
+Status EngineRuntime::unregister_remote_acceptor_route(std::string_view listener_name,
+    FixVersion version, std::string_view local_comp_id, std::string_view remote_comp_id) noexcept {
+    if (!impl_) return Status{ErrorCode::invalid_config};
+    try {
+        if (!impl_->has_run.load(std::memory_order_acquire)) {
+            return impl_->unregister_remote_route_impl(listener_name, version, local_comp_id, remote_comp_id);
+        }
+        if (impl_->life->load(std::memory_order_acquire) != EngineLife::running)
+            return Status{ErrorCode::engine_stopped};
+        Impl::AdminCommand cmd{};
+        cmd.kind = Impl::AdminCommandKind::unregister_remote_route;
+        cmd.route_listener_name = std::string{listener_name};
+        cmd.remote_route.version = version;
+        cmd.remote_route.local_comp_id = std::string{local_comp_id};
+        cmd.remote_route.remote_comp_id = std::string{remote_comp_id};
+        return impl_->submit_sync_admin(std::move(cmd));
     } catch (...) {
         return Status{ErrorCode::capacity_exceeded};
     }
 }
 
 Result<SessionHandle> EngineRuntime::add_acceptor(AcceptorConfig config) noexcept {
-    if (!impl_ || impl_->has_run.load(std::memory_order_acquire) ||
-        !plain_identifier(config.name, 128) ||
-        !plain_identifier(config.local_comp_id, 64) ||
-        !plain_identifier(config.remote_comp_id, 64) ||
-        config.local_comp_id == config.remote_comp_id ||
-        impl_->initiators.size() + impl_->acceptors.size() >= impl_->config.max_sessions)
-        return Status{ErrorCode::invalid_config};
-    std::size_t listener_index = no_index;
-    for (std::size_t i = 0; i < impl_->listeners.size(); ++i)
-        if (impl_->listeners[i].config.name == config.listener) listener_index = i;
-    if (listener_index == no_index) return Status{ErrorCode::invalid_config};
-    for (const auto& current : impl_->initiators)
-        if (current.name == config.name) return Status{ErrorCode::invalid_config};
-    for (const auto& current : impl_->acceptors)
-        if (current.config.name == config.name ||
-            (current.config.local_comp_id == config.local_comp_id &&
-             current.config.remote_comp_id == config.remote_comp_id &&
-             (same_identity_options(current.config.settings, config.settings) ||
-              (current.listener_index == listener_index && current.config.settings.version == config.settings.version))))
-            return Status{ErrorCode::invalid_config};
-    for (const auto& current : impl_->initiators)
-        if (current.name == config.name ||
-            (current.sender_comp_id == config.local_comp_id &&
-             current.target_comp_id == config.remote_comp_id &&
-             same_identity_options(current.settings, config.settings)))
-            return Status{ErrorCode::invalid_config};
+    if (!impl_) return Status{ErrorCode::invalid_config};
+    const auto current_life = impl_->life->load(std::memory_order_acquire);
+    if (!impl_->has_run.load(std::memory_order_acquire)) {
+        return impl_->add_acceptor_impl(std::move(config), false);
+    }
+    if (current_life != EngineLife::running) return Status{ErrorCode::engine_stopped};
     try {
-        const auto name = config.name;
-        impl_->acceptors.reserve(impl_->acceptors.size() + 1);
-        impl_->sessions.reserve(impl_->sessions.size() + 1);
-        auto control = impl_->make_session_control(name, config.local_comp_id, config.remote_comp_id, config.settings);
-        impl_->acceptors.push_back(Impl::Acceptor{std::move(config), listener_index, nullptr, control, 0, false, {}});
-        return SessionHandle{name, control->sender};
-    } catch (...) { return Status{ErrorCode::capacity_exceeded}; }
+        Impl::AdminCommand cmd{};
+        cmd.kind = Impl::AdminCommandKind::add_acceptor;
+        cmd.session_name = config.name;
+        cmd.acceptor_config = std::move(config);
+        std::optional<SessionHandle> handle{};
+        const auto st = impl_->submit_sync_admin(std::move(cmd), &handle);
+        if (!st.ok()) return st;
+        if (!handle) return Status{ErrorCode::io_error};
+        return std::move(*handle);
+    } catch (...) {
+        return Status{ErrorCode::capacity_exceeded};
+    }
+}
+
+Status EngineRuntime::remove_session(std::string_view session_name) noexcept {
+    if (!impl_ || session_name.empty()) return Status{ErrorCode::invalid_value};
+    if (!impl_->has_run.load(std::memory_order_acquire)) {
+        return impl_->remove_session_impl(session_name, monotonic_ms(), false);
+    }
+    if (impl_->life->load(std::memory_order_acquire) != EngineLife::running)
+        return Status{ErrorCode::engine_stopped};
+    try {
+        Impl::AdminCommand cmd{};
+        cmd.kind = Impl::AdminCommandKind::remove_session;
+        cmd.session_name = std::string{session_name};
+        return impl_->submit_sync_admin(std::move(cmd));
+    } catch (...) {
+        return Status{ErrorCode::capacity_exceeded};
+    }
+}
+
+Status EngineRuntime::activate_session(std::string_view session_name) noexcept {
+    if (!impl_ || session_name.empty()) return Status{ErrorCode::invalid_value};
+    const auto current_life = impl_->life->load(std::memory_order_acquire);
+    if (!impl_->has_run.load(std::memory_order_acquire) || current_life == EngineLife::configured) {
+        std::lock_guard lock(impl_->sessions_mutex);
+        for (const auto& s : impl_->sessions) {
+            if (s && s->name == session_name) {
+                s->deactivated.store(false, std::memory_order_release);
+                return Status::success();
+            }
+        }
+        return Status{ErrorCode::invalid_value};
+    }
+    if (current_life != EngineLife::running) return Status{ErrorCode::engine_stopped};
+    try {
+        Impl::AdminCommand cmd{};
+        cmd.kind = Impl::AdminCommandKind::activate_session;
+        cmd.session_name = std::string{session_name};
+        return impl_->submit_sync_admin(std::move(cmd));
+    } catch (...) {
+        return Status{ErrorCode::capacity_exceeded};
+    }
+}
+
+Status EngineRuntime::deactivate_session(std::string_view session_name,
+    std::string_view reason) noexcept {
+    if (!impl_ || session_name.empty()) return Status{ErrorCode::invalid_value};
+    if (reason.size() > max_admin_reason_bytes || (!reason.empty() && !detail::is_valid_text(reason)))
+        return Status{ErrorCode::invalid_value, tag::text};
+    const auto current_life = impl_->life->load(std::memory_order_acquire);
+    if (!impl_->has_run.load(std::memory_order_acquire) || current_life == EngineLife::configured) {
+        std::lock_guard lock(impl_->sessions_mutex);
+        for (const auto& s : impl_->sessions) {
+            if (s && s->name == session_name) {
+                s->deactivated.store(true, std::memory_order_release);
+                return Status::success();
+            }
+        }
+        return Status{ErrorCode::invalid_value};
+    }
+    if (current_life != EngineLife::running) return Status{ErrorCode::engine_stopped};
+    try {
+        Impl::AdminCommand cmd{};
+        cmd.kind = Impl::AdminCommandKind::deactivate_session;
+        cmd.session_name = std::string{session_name};
+        cmd.reason = std::string{reason};
+        return impl_->submit_sync_admin(std::move(cmd));
+    } catch (...) {
+        return Status{ErrorCode::capacity_exceeded};
+    }
 }
 
 Status EngineRuntime::validate() const noexcept {
@@ -5371,6 +6076,7 @@ bool EngineRuntime::running() const noexcept {
 Result<SessionSnapshot> EngineRuntime::snapshot(std::string_view name) const noexcept {
     if (!impl_) return Status{ErrorCode::invalid_config};
     try {
+        std::lock_guard lock(impl_->sessions_mutex);
         for (const auto& session : impl_->sessions) if (session && session->name == name) {
             SessionSnapshot result;
             result.name = session->name;
@@ -5392,6 +6098,7 @@ Result<SessionSnapshot> EngineRuntime::snapshot(std::string_view name) const noe
             result.read_paused = session->read_paused.load(std::memory_order_relaxed);
             result.active_endpoint_index = session->active_endpoint_index.load(std::memory_order_acquire);
             result.unexpected_fields = session->unexpected_fields.load(std::memory_order_relaxed);
+            result.deactivated = session->deactivated.load(std::memory_order_acquire);
             return result;
         }
         return Status{ErrorCode::invalid_value};
@@ -5419,8 +6126,11 @@ Status EngineRuntime::request_logout(std::string_view session_name,
     const auto current_life = impl_->life->load(std::memory_order_acquire);
     if (current_life != EngineLife::running) return Status{ErrorCode::not_ready};
     bool found = false;
-    for (const auto& s : impl_->sessions) {
-        if (s && s->name == session_name) { found = true; break; }
+    {
+        std::lock_guard lock(impl_->sessions_mutex);
+        for (const auto& s : impl_->sessions) {
+            if (s && s->name == session_name) { found = true; break; }
+        }
     }
     if (!found) return Status{ErrorCode::invalid_value};
     try {
@@ -5448,8 +6158,11 @@ Status EngineRuntime::request_reconnect(std::string_view session_name) noexcept 
     const auto current_life = impl_->life->load(std::memory_order_acquire);
     if (current_life != EngineLife::running) return Status{ErrorCode::not_ready};
     bool found = false;
-    for (const auto& s : impl_->sessions) {
-        if (s && s->name == session_name) { found = true; break; }
+    {
+        std::lock_guard lock(impl_->sessions_mutex);
+        for (const auto& s : impl_->sessions) {
+            if (s && s->name == session_name) { found = true; break; }
+        }
     }
     if (!found) return Status{ErrorCode::invalid_value};
     try {
@@ -5476,32 +6189,32 @@ Status EngineRuntime::request_sequence_reset(std::string_view session_name,
     if (!impl_ || session_name.empty()) return Status{ErrorCode::invalid_value};
     if (reason.empty() || reason.size() > max_admin_reason_bytes || !detail::is_valid_text(reason))
         return Status{ErrorCode::invalid_value, tag::text};
-    bool found = false;
-    bool allowed = false;
-    std::shared_ptr<SessionControl> ctrl;
-    for (std::size_t i = 0; i < impl_->initiators.size(); ++i) {
-        if (impl_->initiators[i].name == session_name) {
-            found = true;
-            allowed = impl_->initiators[i].settings.allow_sequence_reset;
-            ctrl = impl_->initiator_sessions[i];
-            break;
-        }
-    }
-    if (!found) {
-        for (const auto& acc : impl_->acceptors) {
-            if (acc.config.name == session_name) {
-                found = true;
-                allowed = acc.config.settings.allow_sequence_reset;
-                ctrl = acc.session;
-                break;
-            }
-        }
-    }
-    if (!found) return Status{ErrorCode::invalid_value};
-    if (!allowed) return Status{ErrorCode::sequence_reset_denied, tag::reset_seq_num_flag};
     const auto current_life = impl_->life->load(std::memory_order_acquire);
     try {
         if (current_life == EngineLife::configured) {
+            bool found = false;
+            bool allowed = false;
+            std::shared_ptr<SessionControl> ctrl;
+            for (std::size_t i = 0; i < impl_->initiators.size(); ++i) {
+                if (impl_->initiators[i].name == session_name) {
+                    found = true;
+                    allowed = impl_->initiators[i].settings.allow_sequence_reset;
+                    ctrl = impl_->initiator_sessions[i];
+                    break;
+                }
+            }
+            if (!found) {
+                for (const auto& acc : impl_->acceptors) {
+                    if (acc.config.name == session_name) {
+                        found = true;
+                        allowed = acc.config.settings.allow_sequence_reset;
+                        ctrl = acc.session;
+                        break;
+                    }
+                }
+            }
+            if (!found) return Status{ErrorCode::invalid_value};
+            if (!allowed) return Status{ErrorCode::sequence_reset_denied, tag::reset_seq_num_flag};
             if (ctrl) {
                 ctrl->prestart_admin_reset = true;
                 ctrl->prestart_admin_reset_reason = std::string{reason};
@@ -5513,16 +6226,7 @@ Status EngineRuntime::request_sequence_reset(std::string_view session_name,
         cmd.kind = Impl::AdminCommandKind::sequence_reset;
         cmd.session_name = std::string{session_name};
         cmd.reason = std::string{reason};
-        if (std::this_thread::get_id() == impl_->owner_thread) {
-            return impl_->execute_admin_command(cmd, monotonic_ms());
-        }
-        {
-            std::lock_guard lock(impl_->admin_mutex);
-            impl_->admin_commands.push_back(std::move(cmd));
-            impl_->has_admin_commands.store(true, std::memory_order_release);
-        }
-        impl_->wake();
-        return Status::success();
+        return impl_->submit_sync_admin(std::move(cmd));
     } catch (...) {
         return Status{ErrorCode::capacity_exceeded};
     }
@@ -5555,8 +6259,11 @@ Status EngineRuntime::adjust_sequences(std::string_view session_name,
         }
         if (current_life != EngineLife::running) return Status{ErrorCode::engine_stopped};
         bool found = false;
-        for (const auto& s : impl_->sessions) {
-            if (s && s->name == session_name) { found = true; break; }
+        {
+            std::lock_guard lock(impl_->sessions_mutex);
+            for (const auto& s : impl_->sessions) {
+                if (s && s->name == session_name) { found = true; break; }
+            }
         }
         if (!found) return Status{ErrorCode::invalid_value};
         Impl::AdminCommand cmd{};

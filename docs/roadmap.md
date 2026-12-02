@@ -51,15 +51,17 @@ Goal achieved: Pushed full-dictionary strict inbound parsing into the **260–27
 
 ---
 
-## Phase 4 (Future): Production Venue Customization & Dynamic Gateway Control Plane
+## Phase 4: Production Venue Customization & Dynamic Gateway Control Plane
 
-### 4.1 [Planned] Dynamic Outbound Session/Admin Hooks (`SessionMessageProvider` Equivalent)
-- Allow zero-allocation / lightweight per-message callbacks when constructing outbound `Logon` (and `Logout`/`Reject`) frames on every connect/reconnect attempt, enabling dynamic HMAC-SHA256 / Ed25519 signing over live `SendingTime` and `MsgSeqNum` values required by modern crypto and derivatives venues.
+### 4.1 [Deferred] Dynamic Outbound Session/Admin Hooks (`SessionMessageProvider` Equivalent)
+- *(Deferred for now)* Allow zero-allocation / lightweight per-message callbacks when constructing outbound `Logon` (and `Logout`/`Reject`) frames on every connect/reconnect attempt, enabling dynamic HMAC-SHA256 / Ed25519 signing over live `SendingTime` and `MsgSeqNum` values required by modern crypto and derivatives venues.
 
-### 4.2 [Planned] Runtime Dynamic Session Management, Accept Filtering & Timezone/Chained Schedules
-- **Dynamic session lifecycle**: Add/remove sessions at runtime without restarting `Engine` / `ShardedEngine`, plus explicit `activate` / `deactivate` operational pause states.
-- **Accept filtering & handshake isolation**: Support IP/CIDR allowlists and connection rate limits at raw TCP `accept()` time prior to TLS handshakes, and isolate `Logon`/TLS handshake storms from steady-state trading shards.
-- **Timezone & chained schedules**: Extend `SessionSchedule` with IANA timezone / automatic DST handling and multi-segment chained windows.
+### 4.2 [Done] Runtime Dynamic Session Management, Accept Filtering & Timezone/Chained Schedules
+- **Implemented**:
+  - **Dynamic session lifecycle**: `Engine` and `ShardedEngine` now support thread-safe runtime `add_initiator()` / `add_acceptor()` / `remove_session()` without restarting reactor loops, plus operational pause controls `activate_session()` / `deactivate_session()` (`SessionSnapshot::deactivated` — gracefully logging out active connections, blocking initiator auto-reconnects, and rejecting inbound acceptor Logons while paused).
+  - **Accept filtering & handshake isolation**: Raw TCP `accept()` now evaluates `ListenerConfig::accept_filter` (pre-parsed IPv4/IPv6 CIDR `ip_allowlist`, global and bounded per-IP token-bucket connection rate limits, and optional `custom_filter` hook) prior to pending queue allocation or TLS handshakes, returning `ErrorCode::access_denied` / `ErrorCode::rate_limited`. Added `SocketOptions::reuse_port` (`SO_REUSEPORT`) and `ShardedEngineConfig::isolate_handshakes` (+ `handshake_cpu_core`) to isolate TCP `accept()`, filtering, TLS handshakes, and `Logon` routing onto a dedicated handshake shard separate from steady-state trading shards.
+  - **Timezone & chained schedules**: Extended `SessionSchedule` with RFC 8536 binary TZif v1/v2/v3 IANA timezone loading (`SessionSchedule::timezone`, e.g. `"America/New_York"`, `"Europe/London"`, `"Asia/Shanghai"`) with automatic DST & POSIX TZ footer support, multi-day continuous weekly windows (`ScheduleWindow::weekly`), and multi-segment chained windows (`ScheduleWindow::chain_group` sharing one logical `window_id` across intra-day breaks or weekly maintenance windows), plus full TOML CLI configuration support.
+- **Verified Result**: All 46 ASan+UBSan contract tests (including `p4_features_test` covering EST/EDT DST transitions, chained intra-day/weekly schedules, CIDR allowlist/rate-limit/custom-filter rejection, live runtime add/deactivate/activate/remove/re-add, and `ShardedEngine` handshake isolation) pass cleanly.
 
 ---
 

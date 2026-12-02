@@ -87,6 +87,25 @@ struct InitiatorConfig {
     SocketOptions socket_options{};
 };
 
+// Optional raw-TCP accept-time IP/CIDR allowlist, token-bucket rate limiter, and custom
+// admission hook evaluated immediately after accept() prior to TLS handshakes or buffer allocation.
+struct AcceptFilterConfig {
+    // Allowed source IPv4/IPv6 addresses or CIDR blocks (e.g. "127.0.0.1/32", "10.0.0.0/8", "::1").
+    // Empty means all source IPs are allowed.
+    std::vector<std::string> ip_allowlist{};
+    // Global maximum accepted connections per second on this listener (0 = unlimited).
+    std::uint32_t max_connections_per_sec{0};
+    // Global token-bucket burst size (0 = defaults to max_connections_per_sec).
+    std::uint32_t burst_size{0};
+    // Per-source-IP maximum accepted connections per second (0 = unlimited).
+    std::uint32_t per_ip_max_connections_per_sec{0};
+    // Per-source-IP token-bucket burst size (0 = defaults to per_ip_max_connections_per_sec).
+    std::uint32_t per_ip_burst_size{0};
+    // Optional custom accept-time admission callback (peer_ip, peer_port).
+    // Returning a non-OK Status rejects and immediately closes the accepted TCP socket.
+    std::function<Status(std::string_view, std::uint16_t)> custom_filter{};
+};
+
 struct ListenerConfig {
     std::string name;
     TcpEndpoint endpoint;
@@ -94,6 +113,8 @@ struct ListenerConfig {
     TlsConfig tls{};
     // Optional low-latency socket tuning applied to listening & accepted sockets.
     SocketOptions socket_options{};
+    // Optional raw-TCP accept filter (IP/CIDR allowlist, connection rate limits, custom hook).
+    AcceptFilterConfig accept_filter{};
 };
 
 struct AcceptorConfig {
@@ -163,6 +184,7 @@ struct SessionSnapshot {
     bool read_paused{};
     std::size_t active_endpoint_index{};
     std::uint64_t unexpected_fields{};
+    bool deactivated{};
 };
 
 struct ErrorEvent {
@@ -207,14 +229,22 @@ public:
     [[nodiscard]] Result<SessionHandle> add_initiator(InitiatorConfig config) noexcept;
     [[nodiscard]] Result<ListenerHandle> add_listener(ListenerConfig config) noexcept;
     [[nodiscard]] Result<SessionHandle> add_acceptor(AcceptorConfig config) noexcept;
+    // Dynamic runtime (or pre-run) session lifecycle & operational pause controls.
+    [[nodiscard]] Status remove_session(std::string_view session_name) noexcept;
+    [[nodiscard]] Status activate_session(std::string_view session_name) noexcept;
+    [[nodiscard]] Status deactivate_session(std::string_view session_name,
+        std::string_view reason = {}) noexcept;
     // Internal sharded-reactor hooks: add a non-binding virtual listener on a non-zero shard
-    // and register a Logon-routing rule on the listener-owning shard to hand accepted sockets
-    // directly to the owning shard's reactor loop.
+    // and register/unregister Logon-routing rules on the listener-owning shard to hand accepted
+    // sockets directly to the owning shard's reactor loop.
     [[nodiscard]] Result<ListenerHandle> add_handoff_listener(ListenerConfig config) noexcept;
     [[nodiscard]] Status register_remote_acceptor_route(std::string_view listener_name,
         FixVersion version, std::string_view local_comp_id, std::string_view remote_comp_id,
         EngineRuntime* target_shard, bool verify_checksum = true,
         WireHints route_wire_hints = {}) noexcept;
+    [[nodiscard]] Status unregister_remote_acceptor_route(std::string_view listener_name,
+        FixVersion version, std::string_view local_comp_id,
+        std::string_view remote_comp_id) noexcept;
     [[nodiscard]] Status validate() const noexcept;
     [[nodiscard]] Status run() noexcept;
     [[nodiscard]] Status start() noexcept;
@@ -387,6 +417,20 @@ public:
 
     [[nodiscard]] Result<SessionHandle> add_acceptor(AcceptorConfig config) noexcept {
         return runtime_->add_acceptor(std::move(config));
+    }
+
+    // Dynamic session lifecycle & operational pause controls (safe before run() and at runtime).
+    [[nodiscard]] Status remove_session(std::string_view session_name) noexcept {
+        return runtime_->remove_session(session_name);
+    }
+
+    [[nodiscard]] Status activate_session(std::string_view session_name) noexcept {
+        return runtime_->activate_session(session_name);
+    }
+
+    [[nodiscard]] Status deactivate_session(std::string_view session_name,
+        std::string_view reason = {}) noexcept {
+        return runtime_->deactivate_session(session_name, reason);
     }
 
     [[nodiscard]] Status ignore_message(std::string_view msg_type,

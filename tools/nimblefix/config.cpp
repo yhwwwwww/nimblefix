@@ -273,7 +273,8 @@ class Loader {
             return opts;
         const auto p = std::string{prefix} + ".socket_options";
         if (listener) {
-            keys(*value, p, {"so_busy_poll_us", "tcp_quickack", "send_buffer_bytes", "recv_buffer_bytes"});
+            keys(*value, p, {"so_busy_poll_us", "tcp_quickack", "send_buffer_bytes", "recv_buffer_bytes", "reuse_port"});
+            opts.reuse_port = boolean(*value, "reuse_port", p, false);
         } else {
             keys(*value, p,
                  {"local_bind_ip", "local_bind_port", "so_busy_poll_us", "tcp_quickack",
@@ -297,6 +298,39 @@ class Loader {
         opts.send_buffer_bytes = integer(*value, "send_buffer_bytes", p, 0, 0, 256U * 1024U * 1024U);
         opts.recv_buffer_bytes = integer(*value, "recv_buffer_bytes", p, 0, 0, 256U * 1024U * 1024U);
         return opts;
+    }
+
+    AcceptFilterConfig accept_filter(const toml::table &parent, std::string_view prefix) {
+        AcceptFilterConfig cfg;
+        const auto *value = table(parent, "accept_filter", prefix);
+        if (value == nullptr)
+            return cfg;
+        const auto p = std::string{prefix} + ".accept_filter";
+        keys(*value, p,
+             {"ip_allowlist", "max_connections_per_sec", "burst_size",
+              "per_ip_max_connections_per_sec", "per_ip_burst_size"});
+        if (const auto *list = value->get("ip_allowlist")) {
+            const auto *array = list->as_array();
+            if (array == nullptr || array->size() > 1024) {
+                error(list, p + ".ip_allowlist", "an array of at most 1024 IP or CIDR strings");
+            } else {
+                for (const auto &entry : *array) {
+                    if (const auto s = entry.value<std::string>())
+                        cfg.ip_allowlist.push_back(*s);
+                    else
+                        error(&entry, p + ".ip_allowlist", "an IP or CIDR string");
+                }
+            }
+        }
+        cfg.max_connections_per_sec = static_cast<std::uint32_t>(
+            integer(*value, "max_connections_per_sec", p, 0, 0, 10'000'000));
+        cfg.burst_size = static_cast<std::uint32_t>(
+            integer(*value, "burst_size", p, 0, 0, 10'000'000));
+        cfg.per_ip_max_connections_per_sec = static_cast<std::uint32_t>(
+            integer(*value, "per_ip_max_connections_per_sec", p, 0, 0, 10'000'000));
+        cfg.per_ip_burst_size = static_cast<std::uint32_t>(
+            integer(*value, "per_ip_burst_size", p, 0, 0, 10'000'000));
+        return cfg;
     }
 
     void session_schema(const toml::table &session, std::string_view prefix, std::string session_name,
@@ -429,10 +463,12 @@ class Loader {
         }
         if (const auto *schedule = table(session, "schedule", prefix)) {
             const auto p = std::string{prefix} + ".schedule";
-            keys(*schedule, p, {"enabled", "weekdays", "start_utc", "end_utc", "reset_on_schedule_boundary"});
+            keys(*schedule, p, {"enabled", "weekdays", "start_utc", "end_utc",
+                                "reset_on_schedule_boundary", "timezone", "windows"});
             result.schedule.enabled = boolean(*schedule, "enabled", p, true);
             result.schedule.reset_on_schedule_boundary =
                 boolean(*schedule, "reset_on_schedule_boundary", p, false);
+            result.schedule.timezone = string(*schedule, "timezone", p);
             if (const auto *weekdays = schedule->get("weekdays")) {
                 const auto *array = weekdays->as_array();
                 if (array == nullptr)
@@ -452,7 +488,7 @@ class Loader {
                 if (text == "24:00:00" && end)
                     return 86'400;
                 if (text.size() != 8 || text[2] != ':' || text[5] != ':') {
-                    error(schedule, p, "UTC HH:MM:SS");
+                    error(schedule, p, "HH:MM:SS");
                     return end ? 86'400 : 0;
                 }
                 unsigned parts[3]{};
@@ -460,17 +496,62 @@ class Loader {
                     const auto *first = text.data() + i * 3;
                     const auto converted = std::from_chars(first, first + 2, parts[i]);
                     if (converted.ec != std::errc{} || converted.ptr != first + 2) {
-                        error(schedule, p, "UTC HH:MM:SS");
+                        error(schedule, p, "HH:MM:SS");
                         return end ? 86'400 : 0;
                     }
                 }
                 if (parts[0] > 23 || parts[1] > 59 || parts[2] > 59)
-                    error(schedule, p, "valid UTC clock time");
+                    error(schedule, p, "valid clock time");
                 return parts[0] * 3600 + parts[1] * 60 + parts[2];
             };
             result.schedule.start_second_utc =
                 parse_time(string(*schedule, "start_utc", p, "00:00:00"), false);
             result.schedule.end_second_utc = parse_time(string(*schedule, "end_utc", p, "24:00:00"), true);
+            if (const auto *wins = schedule->get("windows")) {
+                const auto *array = wins->as_array();
+                if (array == nullptr || array->empty() || array->size() > 64) {
+                    error(wins, p + ".windows", "a non-empty array of at most 64 window tables");
+                } else {
+                    for (std::size_t wi = 0; wi < array->size(); ++wi) {
+                        const auto *wtab = array->get(wi)->as_table();
+                        const auto wp = p + ".windows[" + std::to_string(wi) + "]";
+                        if (wtab == nullptr) {
+                            error(array->get(wi), wp, "a schedule window table");
+                            continue;
+                        }
+                        keys(*wtab, wp, {"weekdays", "start", "end", "start_weekday", "end_weekday", "chain_group"});
+                        ScheduleWindow win{};
+                        if (const auto *wds = wtab->get("weekdays")) {
+                            const auto *warr = wds->as_array();
+                            if (warr == nullptr) {
+                                error(wds, wp + ".weekdays", "an array of weekday integers 0..6");
+                            } else {
+                                win.weekdays = 0;
+                                for (const auto &d : *warr) {
+                                    const auto v = d.value<std::int64_t>();
+                                    if (!v || *v < 0 || *v > 6) error(&d, wp + ".weekdays", "integer 0..6");
+                                    else win.weekdays |= static_cast<std::uint8_t>(1U << *v);
+                                }
+                            }
+                        }
+                        if (const auto *sw = wtab->get("start_weekday")) {
+                            const auto v = sw->value<std::int64_t>();
+                            if (!v || *v < 0 || *v > 6) error(sw, wp + ".start_weekday", "integer 0..6");
+                            else win.start_weekday = static_cast<std::int8_t>(*v);
+                        }
+                        if (const auto *ew = wtab->get("end_weekday")) {
+                            const auto v = ew->value<std::int64_t>();
+                            if (!v || *v < 0 || *v > 6) error(ew, wp + ".end_weekday", "integer 0..6");
+                            else win.end_weekday = static_cast<std::int8_t>(*v);
+                        }
+                        win.start_second = parse_time(string(*wtab, "start", wp, "00:00:00"), false);
+                        win.end_second = parse_time(string(*wtab, "end", wp, "24:00:00"), true);
+                        win.chain_group = static_cast<std::uint16_t>(
+                            integer(*wtab, "chain_group", wp, 0, 0, 65'535));
+                        result.schedule.windows.push_back(win);
+                    }
+                }
+            }
         }
         if (const auto *flow = table(session, "flow_control", prefix)) {
             const auto p = std::string{prefix} + ".flow_control";
@@ -530,7 +611,8 @@ class Loader {
                   "max_pending_inbound_bytes", "max_pending_sender_messages", "max_pending_sender_bytes",
                   "sender_receipt_capacity", "max_producer_lanes_per_session", "diagnostic_capacity", "queued",
                   "io_backend", "tcpdirect", "idle_strategy", "idle_spin_iterations", "idle_yield_iterations",
-                  "cpu_core", "shards", "cpu_cores", "telemetry_path", "telemetry_stage_probes"});
+                  "cpu_core", "shards", "cpu_cores", "isolate_handshakes", "handshake_cpu_core",
+                  "telemetry_path", "telemetry_stage_probes"});
             const auto dispatch = string(*engine, "dispatch", "engine", "inline");
             if (dispatch == "queued")
                 document.dispatch = ConfigDispatch::queued_callbacks;
@@ -625,6 +707,14 @@ class Loader {
                         else
                             document.cpu_cores.push_back(static_cast<int>(*val));
                     }
+            }
+            document.isolate_handshakes = boolean(*engine, "isolate_handshakes", "engine", false);
+            if (const auto *hcore = engine->get("handshake_cpu_core")) {
+                const auto val = hcore->value<std::int64_t>();
+                if (!val || *val < -1 || *val >= 1024)
+                    error(hcore, "engine.handshake_cpu_core", "integer -1..1023");
+                else
+                    document.handshake_cpu_core = static_cast<int>(*val);
             }
             if (engine->contains("telemetry_path"))
                 document.engine.telemetry_path = path(string(*engine, "telemetry_path", "engine"));
@@ -722,13 +812,14 @@ class Loader {
                         error(array->get(i), p, "a listener table");
                         continue;
                     }
-                    keys(*listener, p, {"name", "endpoint", "backlog", "tls", "socket_options"});
+                    keys(*listener, p, {"name", "endpoint", "backlog", "tls", "socket_options", "accept_filter"});
                     ListenerConfig value;
                     value.name = string(*listener, "name", p, {}, true);
                     value.endpoint = endpoint(*listener, "endpoint", p, true);
                     value.backlog = integer(*listener, "backlog", p, 128, 1, 65'535);
                     value.tls = tls(*listener, p);
                     value.socket_options = socket_options(*listener, p, true);
+                    value.accept_filter = accept_filter(*listener, p);
                     document.listeners.push_back(std::move(value));
                 }
         }
@@ -932,8 +1023,9 @@ std::vector<ConfigDiagnostic> validate_config(const ConfigDocument &document) no
                 add(valid, "engine", std::string(valid.message()));
         };
         const auto validate_with = [&]<class DispatchPolicy>() {
-            if (document.shards > 1) {
-                ShardedEngineConfig scfg{document.engine, document.shards, document.cpu_cores};
+            if (document.shards > 1 || document.isolate_handshakes) {
+                ShardedEngineConfig scfg{document.engine, document.shards, document.cpu_cores,
+                                         document.isolate_handshakes, document.handshake_cpu_core};
                 scfg.base.telemetry_path.clear(); // keep offline validation side-effect-free on disk
                 auto created = ShardedEngine<FlatSchema, DispatchPolicy>::create(std::move(scfg));
                 if (!created.ok()) {

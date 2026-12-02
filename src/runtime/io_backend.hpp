@@ -98,6 +98,10 @@ public:
         (void)listener_handle;
         return Status{ErrorCode::unsupported};
     }
+    [[nodiscard]] virtual Result<int> accept(int listener_handle, PeerAddress* peer_out) noexcept {
+        if (peer_out != nullptr) *peer_out = PeerAddress{};
+        return accept(listener_handle);
+    }
     virtual void close_listener(int listener_handle) noexcept { (void)listener_handle; }
 
     [[nodiscard]] virtual Result<int> connect(std::string_view host, std::uint16_t port,

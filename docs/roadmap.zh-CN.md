@@ -51,15 +51,17 @@
 
 ---
 
-## Phase 4（后续规划）：实盘接入定制与网关动态控制面
+## Phase 4：实盘接入定制与网关动态控制面
 
-### 4.1 [Planned] 会话级动态管理帧钩子（对标 `SessionMessageProvider`）
-- 支持在每次建连与断线重连构造 `Logon`（以及 `Logout`、`Reject` 等会话管理帧）时触发零分配/轻量定制回调，基于当次 `SendingTime` 与 `MsgSeqNum` 动态生成 HMAC-SHA256 / Ed25519 签名或动态口令（满足现代交易所与期货柜台的安全认证要求）。
+### 4.1 [暂缓] 会话级动态管理帧钩子（对标 `SessionMessageProvider`）
+- *（当前暂缓略过）* 支持在每次建连与断线重连构造 `Logon`（以及 `Logout`、`Reject` 等会话管理帧）时触发零分配/轻量定制回调，基于当次 `SendingTime` 与 `MsgSeqNum` 动态生成 HMAC-SHA256 / Ed25519 签名或动态口令（满足现代交易所与期货柜台的安全认证要求）。
 
-### 4.2 [Planned] 运行期动态会话管理、握手隔离与时区/多段日历
-- **动态会话控制**：支持在不重启 `Engine` / `ShardedEngine` 的前提下动态新增、移除会话，并提供显式 `activate` / `deactivate` 运维挂起态（挂起期间禁止自动重连或拒绝入站连接）。
-- **连接准入与握手隔离**：支持 TCP `accept` 阶段的 IP/CIDR 白名单与连接速率限制钩子（在 TLS 握手与缓冲分配前拦截非法连接）；支持将 `ShardedEngine` 的新连接 TLS/Logon 握手从交易分片隔离或按 `SO_REUSEPORT` 分流，抵御开盘重连风暴。
-- **时区与多段交易日历**：扩展 `SessionSchedule` 支持 IANA 时区（自动处理夏令时切换）及跨天多段连续窗口（Chained Schedule）。
+### 4.2 [Done] 运行期动态会话管理、握手隔离与时区/多段日历
+- **落地实现**：
+  - **动态会话控制**：`Engine` 与 `ShardedEngine` 支持在不重启 Reactor 循环的前提下线程安全地运行期动态 `add_initiator()` / `add_acceptor()` / `remove_session()`，并提供 `activate_session()` / `deactivate_session()` 显式运维挂起态（`SessionSnapshot::deactivated`，挂起时优雅登出现有连接，禁止 Initiator 自动重连并拒绝入站 Acceptor Logon）。
+  - **连接准入与握手隔离**：在原始 TCP `accept()` 阶段、TLS 握手与接收缓冲分配之前执行 `ListenerConfig::accept_filter`（预编译 IPv4/IPv6 CIDR `ip_allowlist`、全局及有界单 IP 令牌桶速率限制、`custom_filter` 回调，返回 `ErrorCode::access_denied` / `ErrorCode::rate_limited`）；新增 `SocketOptions::reuse_port`（`SO_REUSEPORT`）与 `ShardedEngineConfig::isolate_handshakes`（及 `handshake_cpu_core`），可将全部 TCP `accept()`、准入过滤、TLS 握手与首包 `Logon` 路由隔离至独立握手分片，消除开盘重连风暴对稳态交易分片的抖动。
+  - **时区与多段交易日历**：扩展 `SessionSchedule` 支持 RFC 8536 二进制 TZif v1/v2/v3 IANA 时区解析（`SessionSchedule::timezone`，如 `"America/New_York"`、`"Europe/London"`、`"Asia/Shanghai"`，含自动夏令时切换与 POSIX TZ 规则尾缀）、跨天连续周窗口（`ScheduleWindow::weekly`）及多段链式窗口（`ScheduleWindow::chain_group` 在午休或日切维护间隙间共享同一逻辑 `window_id`），并同步接入 TOML CLI 配置。
+- **实测结果**：全量 46 项 ASan+UBSan 契约测试（含 `p4_features_test` 覆盖 EST/EDT 夏令时、链式日内/周交易日历、CIDR 白名单/限流/自定义过滤、运行期热增删启停及 `ShardedEngine` 握手隔离）全部通过。
 
 ---
 
