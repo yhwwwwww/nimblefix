@@ -69,10 +69,12 @@ Goal achieved: Pushed full-dictionary strict inbound parsing into the **260–27
 
 To keep `nimblefix_core` lean, the following belong in **optional Layer 3 modules, CLI subcommands, or standalone applications**:
 
-### 5.1 [Planned] Primary-Standby `.nfxj` Journal Replication (Optional `nimblefix_ha`)
-- **Split-brain-free controlled failover**: Mirror Chronicle FIX's pragmatic HA model—stream `.nfxj` journal records from Primary to Standby with controlled promotion rather than automatic distributed leader election.
-- **Async & sync ack modes**: Use lock-free `JournalTailer` for zero-hot-path-impact asynchronous replication by default, with an optional synchronous replica-ack hook before wire transmission for zero-message-loss deployments.
-- **Symmetric role swap for failback**: When Standby promotes to Primary, a recovered former Primary restarts as a Standby sink and catches up via reverse `.nfxj` replication (`B -> A`). Replicating raw journal records (outbound frames, inbound processed sequence cursors, and epoch transitions)—rather than business-only DropCopy—preserves full sequence continuity and `ResendRequest` history across failback.
+### 5.1 [Done] Primary-Standby `.nfxj` Journal Replication (Optional `nimblefix_ha`)
+- **Implemented**:
+  - **Optional Layer 3 module (`nimblefix_ha` / `NimbleFIX::nimblefix_ha`)**: Added `include/nimblefix/ha_replication.hpp` and `src/ha/replication.cpp` (CMake `NIMBLEFIX_ENABLE_HA` / xmake `--ha=y`, linking only `nimblefix_core` + POSIX threads with zero hot-path overhead on `nimblefix_core`).
+  - **Lock-free async & sync-ack modes**: `JournalReplicationPrimary` tails Primary's `.nfxj` journal via `O_RDONLY` `JournalTailer` on a dedicated background thread and streams CRC32C-verified binary frames (all 4 `RecordKind`s: `inbound`, `outbound`, `delivery`, `epoch_reset`) over nonblocking TCP (`TCP_NODELAY`) to Standby (`ReplicationMode::async` by default, or `ReplicationMode::sync_ack` with `require_sync_ack()` / `wait_replicated_outbound()` / `wait_replicated_inbound()` / `wait_replicated_record()` / `wait_caught_up()`).
+  - **Split-brain-free controlled promotion & symmetric failback (`A -> B -> A`)**: `JournalReplicationStandby` negotiates its exact committed cursor `(epoch, next_inbound_seq, next_outbound_seq, completed_inbound_seq, session_key)` on handshake, maps inbound `dependency` records by `(epoch, seq)` rather than physical segment offsets (supporting different segment sizes, multi-segment rotations, reconnect idempotency, and epoch resets), flushes checkpoint & releases `LOCK_EX` cleanly on `promote()`, and supports reverse `.nfxj` catch-up (`B -> A`) preserving full sequence continuity and `ResendRequest` history across failback.
+- **Verified Result**: `ha-replication` test (`tests/ha_replication_test.cpp`) passes cleanly under ASan+UBSan, verifying multi-segment rotation + `GapFill` + `epoch_reset` + Standby reconnect idempotency, `ReplicationMode::sync_ack` blocking/timeout + `identity_mismatch` rejection, and full live FIX 4.4 end-to-end failover & symmetric failback (`A -> B -> A`) with unbroken `ResendRequest` history.
 
 ### 5.2 [Done] Human-Readable Journal Query CLI, Live Control Socket & Reference Router
 - **Implemented**:

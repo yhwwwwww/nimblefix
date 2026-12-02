@@ -69,6 +69,12 @@ option("xml")
     set_description("Build the optional runtime XML component (system libxml2)")
 option_end()
 
+option("ha")
+    set_default(true)
+    set_showmenu(true)
+    set_description("Build optional Layer 3 Primary-Standby .nfxj journal replication module (nimblefix-ha)")
+option_end()
+
 option("cli")
     set_default(true)
     set_showmenu(true)
@@ -193,6 +199,15 @@ if has_config("xml") then
             target:add("linkdirs", package.linkdirs or {}, {public = true})
             target:add("syslinks", package.links or {"xml2"}, {public = true})
         end)
+    target_end()
+end
+
+if has_config("ha") then
+    target("nimblefix-ha")
+        set_kind("static")
+        add_files("src/ha/replication.cpp")
+        add_includedirs("include", {public = true})
+        add_deps("nimblefix-core")
     target_end()
 end
 
@@ -332,6 +347,14 @@ if has_config("tests") then
             add_files("tests/xml_schema_test.cpp")
             add_deps("nimblefix-xml")
             add_tests("default", {runargs = {"schemas"}})
+        target_end()
+    end
+    if has_config("ha") then
+        target("ha_replication-test")
+            set_kind("binary")
+            add_files("tests/ha_replication_test.cpp")
+            add_deps("nimblefix", "nimblefix-ha")
+            add_tests("default", {run_timeout = 45000})
         target_end()
     end
     target("direct_initiator-test")

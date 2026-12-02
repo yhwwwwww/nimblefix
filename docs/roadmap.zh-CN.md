@@ -69,10 +69,12 @@
 
 为保持 `nimblefix_core` 精简纯粹，以下能力规划为**可选上层模块（Layer 3）或 CLI / 独立应用**：
 
-### 5.1 [Planned] 基于 `JournalTailer` 的 Primary-Standby 流式日志复制（可选 `nimblefix_ha`）
-- **无脑裂受控热备模型**：不引入复杂的自动选主共识，采用与 Chronicle FIX Failover 一致的 Primary -> Standby 日志流复制 + 受控升主（Promote）架构。
-- **双确认模式**：默认基于跨进程无锁 `JournalTailer` 异步复制 `.nfxj` 增量记录流（含出站帧、入站已处理位点与 Epoch 审计），对主节点热路径零延迟影响；可选同步复制确认钩子以换取主备零消息丢失。
-- **对称角色翻转与无损回切（Role Swap & Failback）**：备节点升主接管交易后成为新 Primary；原主节点修复后以 Standby（Sink）身份启动并**反向追平增量 `.nfxj` 日志**（而非依赖仅含业务回报的 DropCopy），确保后续计划内回切时双向序列号与 `ResendRequest` 重传历史严格连续。
+### 5.1 [Done] 基于 `JournalTailer` 的 Primary-Standby 流式日志复制（可选 `nimblefix_ha`）
+- **落地实现**：
+  - **可选 Layer 3 模块（`nimblefix_ha` / `NimbleFIX::nimblefix_ha`）**：新增 `include/nimblefix/ha_replication.hpp` 与 `src/ha/replication.cpp`（CMake `NIMBLEFIX_ENABLE_HA` / xmake `--ha=y`），仅依赖 `nimblefix_core` 与 POSIX 线程，对核心库热路径零侵入。
+  - **无锁异步与同步确认双模式**：`JournalReplicationPrimary` 在独立后台线程通过只读 `O_RDONLY` `JournalTailer` 追尾主节点 `.nfxj` 日志，并通过带硬件 CRC32C 校验的二进制 TCP 协议（`TCP_NODELAY`）流式推送全部 4 类日志记录（`inbound`、`outbound`、`delivery`、`epoch_reset`）；默认 `ReplicationMode::async` 零热路径阻塞，可选 `ReplicationMode::sync_ack` 配合 `require_sync_ack()` / `wait_replicated_outbound()` / `wait_replicated_inbound()` / `wait_replicated_record()` / `wait_caught_up()` 等待备节点落盘确认。
+  - **无脑裂受控升主与对称角色翻转回切（`A -> B -> A`）**：`JournalReplicationStandby` 握手时上报本地已提交位点 `(epoch, next_inbound_seq, next_outbound_seq, completed_inbound_seq, session_key)`，按 `(epoch, seq)` 而非物理字节偏移映射 `dependency`（支持异构分段大小、多段轮转、断线重连幂等去重与 `epoch_reset`），调用 `promote()` 优雅停流、刷写 checkpoint 并释放 `LOCK_EX` 供引擎立即接管；原主节点修复后以 Standby 身份接入新主节点即可反向追平 `B -> A` 增量日志，确保回切后双向序列号与 `ResendRequest` 重传历史严格连续。
+- **实测结果**：`ha-replication`（`tests/ha_replication_test.cpp`）在 ASan+UBSan 下全部通过，完整覆盖多段轮转 + `GapFill` + `epoch_reset` + 备节点断线重连幂等、`ReplicationMode::sync_ack` 阻塞/超时与 `identity_mismatch` 拦截，以及真实 FIX 4.4 在线主备切换与对称回切（`A -> B -> A`）全链路重传历史验证。
 
 ### 5.2 [Done] 人类可读日志检索 CLI、在线控制通道与网关样板
 - **落地实现**：

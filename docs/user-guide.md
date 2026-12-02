@@ -721,3 +721,38 @@ Notes and scope boundaries:
 - **Plaintext IPv4 only**: TCPDirect zockets are user-space IPv4 streams without kernel file descriptors; IPv6 endpoints and OpenSSL fd-based TLS return `ErrorCode::unsupported`.
 - **Single-stack ownership**: In `ShardedEngine`, each shard allocates its own `zf_stack` (multi-shard Initiators work independently across shards; cross-shard Acceptor handoff is rejected with `ErrorCode::unsupported` because a `zft` zocket cannot migrate between stacks).
 - **OpenOnload alternative**: Standard POSIX backends (`epoll` / `busy_poll`) and `DirectInitiator` remain transparently compatible with `LD_PRELOAD=libonload.so` without recompilation.
+
+### 7.5 Primary-Standby `.nfxj` Journal Replication (`nimblefix_ha`)
+
+Link the optional Layer 3 library `NimbleFIX::nimblefix_ha` (`-DNIMBLEFIX_ENABLE_HA=ON` / `--ha=y`) to stream `.nfxj` records from a live Primary to a warm Standby without adding any lock or latency to the trading hot path:
+
+```cpp
+#include <nimblefix/ha_replication.hpp>
+
+namespace nf = nimblefix;
+namespace ha = nimblefix::ha;
+
+const std::string key = ha::session_key(nf::FixVersion::fix44, "TRADER", "VENUE");
+
+// On Primary host (alongside live Engine / ShardedEngine / DirectInitiator):
+ha::PrimaryReplicationConfig pcfg{};
+pcfg.journal_path = ha::session_journal_path("./state/node-a", key);
+pcfg.session_key = key;
+pcfg.bind_host = "0.0.0.0";
+pcfg.bind_port = 19876;
+pcfg.mode = ha::ReplicationMode::async; // or ReplicationMode::sync_ack
+auto primary = ha::JournalReplicationPrimary::start(pcfg).value();
+
+// On Standby host:
+ha::StandbyReplicationConfig scfg{};
+scfg.journal_path = ha::session_journal_path("./state/node-b", key);
+scfg.session_key = key;
+scfg.primary_endpoint = {"10.0.0.10", 19876};
+auto standby = ha::JournalReplicationStandby::start(scfg).value();
+
+// Controlled split-brain-free promotion on Standby:
+auto promoted = standby.promote().value(); // Flushes checkpoint and releases LOCK_EX
+// Start Engine / DirectInitiator on "./state/node-b" immediately with exact sequence & ResendRequest continuity!
+```
+
+For planned failback after the former Primary recovers, start a `JournalReplicationPrimary` on the promoted Node B and start `JournalReplicationStandby` on Node A pointing at Node B with Node A's existing `journal_path`: Node A negotiates its last committed cursor, catches up only the delta records (`B -> A`), and promotes back cleanly with unbroken outbound history.

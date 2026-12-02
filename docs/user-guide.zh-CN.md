@@ -718,3 +718,38 @@ tcp_delayed_ack = false
 - **仅支持明文 IPv4**：TCPDirect zocket 为用户态 IPv4 连接，不暴露内核文件描述符；IPv6 地址与基于 OS fd 的 OpenSSL TLS 会返回 `ErrorCode::unsupported`。
 - **单栈归属**：在 `ShardedEngine` 中每个分片各自创建独立 `zf_stack`（多核 Initiator 分片完全独立可用；跨分片 Acceptor 移交因 `zft` 不能跨 `zf_stack` 迁移，会返回 `ErrorCode::unsupported`）。
 - **OpenOnload 兼容**：标准 POSIX 后端（`epoll` / `busy_poll`）及 Layer 0 `DirectInitiator` 无需重新编译即可直接配合 `LD_PRELOAD=libonload.so` 运行。
+
+### 7.5 跨机主备 `.nfxj` 流式日志复制（`nimblefix_ha`）
+
+链接可选 Layer 3 模块 `NimbleFIX::nimblefix_ha`（默认开启 `-DNIMBLEFIX_ENABLE_HA=ON` / `--ha=y`），即可在零热路径锁与延迟影响的前提下将在线 Primary 的 `.nfxj` 日志流式复制到 Standby 节点：
+
+```cpp
+#include <nimblefix/ha_replication.hpp>
+
+namespace nf = nimblefix;
+namespace ha = nimblefix::ha;
+
+const std::string key = ha::session_key(nf::FixVersion::fix44, "TRADER", "VENUE");
+
+// 主节点（与在线 Engine / ShardedEngine / DirectInitiator 并行运行）：
+ha::PrimaryReplicationConfig pcfg{};
+pcfg.journal_path = ha::session_journal_path("./state/node-a", key);
+pcfg.session_key = key;
+pcfg.bind_host = "0.0.0.0";
+pcfg.bind_port = 19876;
+pcfg.mode = ha::ReplicationMode::async; // 或 ReplicationMode::sync_ack
+auto primary = ha::JournalReplicationPrimary::start(pcfg).value();
+
+// 备节点：
+ha::StandbyReplicationConfig scfg{};
+scfg.journal_path = ha::session_journal_path("./state/node-b", key);
+scfg.session_key = key;
+scfg.primary_endpoint = {"10.0.0.10", 19876};
+auto standby = ha::JournalReplicationStandby::start(scfg).value();
+
+// 备节点受控升主（无脑裂切换）：
+auto promoted = standby.promote().value(); // 刷写 checkpoint 并释放 LOCK_EX
+// 随后直接在 "./state/node-b" 启动 Engine / DirectInitiator，无缝继承序列号与 ResendRequest 历史！
+```
+
+当原主节点（Node A）修复准备计划内回切时，只需在已升主的 Node B 上启动 `JournalReplicationPrimary`，并在 Node A 上以 `JournalReplicationStandby` 身份复用原有 `journal_path` 指向 Node B：Node A 会自动上报其故障前的已提交位点，仅反向追平增量日志（`B -> A`），追平后调用 `promote()` 即可带着完整连续的双向序列号与重传历史无损回切。
