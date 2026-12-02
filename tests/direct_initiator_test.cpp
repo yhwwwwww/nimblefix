@@ -440,9 +440,32 @@ void test_default_session_key_auto_derivation() {
     cfg.storage_directory = dir.path;
     cfg.local_comp_id = "BUY";
     cfg.remote_comp_id = "SELL";
-    // session_key intentionally omitted: should auto-derive as FIX.4.4/BUY/SELL.
+    // session_key intentionally omitted: must derive collision-free length-prefixed key
+    // matching make_session_key() and isolating CompIDs containing '/'.
     auto opened = nf::DirectInitiator<fix::Schema>::open(cfg);
     CHECK(opened.ok());
+
+    // R2: A/B -> C and A -> B/C must NOT collide in storage directory or sequences!
+    TempDir iso_dir;
+    nf::DirectInitiatorConfig c1{};
+    c1.storage_directory = iso_dir.path;
+    c1.local_comp_id = "A/B";
+    c1.remote_comp_id = "C";
+    {
+        auto o1 = nf::DirectInitiator<nf::FlatSchema>::open(c1);
+        CHECK(o1.ok());
+        CHECK(o1.value().adjust_sequences(1, 10, "r2 isolate").ok());
+        CHECK(o1.value().next_outbound_seq() == 10);
+    }
+    nf::DirectInitiatorConfig c2{};
+    c2.storage_directory = iso_dir.path;
+    c2.local_comp_id = "A";
+    c2.remote_comp_id = "B/C";
+    {
+        auto o2 = nf::DirectInitiator<nf::FlatSchema>::open(c2);
+        CHECK(o2.ok());
+        CHECK(o2.value().next_outbound_seq() == 1);
+    }
 }
 
 void test_stream_enqueue_batch_and_spsc_queue() {

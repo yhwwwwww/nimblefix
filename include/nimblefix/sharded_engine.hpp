@@ -299,8 +299,9 @@ public:
     // Safe both before run() and dynamically at runtime without restarting shards.
     [[nodiscard]] Result<SessionHandle> add_initiator(InitiatorConfig config,
         std::size_t shard_index = auto_shard) noexcept {
-        if (shards_.empty() || !map_mutex_) return Status{ErrorCode::invalid_config};
+        if (shards_.empty() || !map_mutex_ || !lifecycle_mutex_) return Status{ErrorCode::invalid_config};
         try {
+            std::lock_guard lifecycle_lock(*lifecycle_mutex_);
             std::size_t target = shard_index;
             const std::string name = config.name;
             {
@@ -313,7 +314,12 @@ public:
             if (!handle.ok()) return handle.status();
             {
                 std::lock_guard lock(*map_mutex_);
-                sessions_.emplace(name, SessionMeta{target, false, {}, FixVersion::fix44, {}, {}});
+                const auto [it, inserted] =
+                    sessions_.emplace(name, SessionMeta{target, false, {}, FixVersion::fix44, {}, {}});
+                if (!inserted) {
+                    (void)shards_[target]->remove_session(name);
+                    return Status{ErrorCode::invalid_config};
+                }
             }
             return handle;
         } catch (...) {
@@ -324,8 +330,9 @@ public:
     // Safe both before run() and dynamically at runtime without restarting shards.
     [[nodiscard]] Result<SessionHandle> add_acceptor(AcceptorConfig config,
         std::size_t shard_index = auto_shard) noexcept {
-        if (shards_.empty() || !map_mutex_) return Status{ErrorCode::invalid_config};
+        if (shards_.empty() || !map_mutex_ || !lifecycle_mutex_) return Status{ErrorCode::invalid_config};
         try {
+            std::lock_guard lifecycle_lock(*lifecycle_mutex_);
             std::size_t target = shard_index;
             const std::string name = config.name;
             {
@@ -355,7 +362,17 @@ public:
             }
             {
                 std::lock_guard lock(*map_mutex_);
-                sessions_.emplace(name, SessionMeta{target, true, listener_name, version, local_comp, remote_comp});
+                const auto [it, inserted] = sessions_.emplace(
+                    name, SessionMeta{target, true, listener_name, version, local_comp, remote_comp});
+                if (!inserted) {
+                    if (needs_remote_route) {
+                        auto& owner = handshake_shard_ ? *handshake_shard_ : *shards_[0];
+                        (void)owner.unregister_remote_acceptor_route(
+                            listener_name, version, local_comp, remote_comp);
+                    }
+                    (void)shards_[target]->remove_session(name);
+                    return Status{ErrorCode::invalid_config};
+                }
             }
             return handle;
         } catch (...) {
@@ -365,8 +382,9 @@ public:
 
     // Dynamically remove an initiator or acceptor session (before run() or at runtime).
     [[nodiscard]] Status remove_session(std::string_view session_name) noexcept {
-        if (shards_.empty() || !map_mutex_) return Status{ErrorCode::invalid_config};
+        if (shards_.empty() || !map_mutex_ || !lifecycle_mutex_) return Status{ErrorCode::invalid_config};
         try {
+            std::lock_guard lifecycle_lock(*lifecycle_mutex_);
             SessionMeta meta{};
             {
                 std::lock_guard lock(*map_mutex_);
@@ -528,11 +546,13 @@ private:
                   std::unique_ptr<detail::EngineRuntime> handshake_shard) noexcept
         : shards_(std::move(shards)),
           handshake_shard_(std::move(handshake_shard)),
-          map_mutex_(std::make_unique<std::mutex>()) {}
+          map_mutex_(std::make_unique<std::mutex>()),
+          lifecycle_mutex_(std::make_unique<std::mutex>()) {}
 
     std::vector<std::unique_ptr<detail::EngineRuntime>> shards_{};
     std::unique_ptr<detail::EngineRuntime> handshake_shard_{};
     mutable std::unique_ptr<std::mutex> map_mutex_{};
+    mutable std::unique_ptr<std::mutex> lifecycle_mutex_{};
     std::unordered_map<std::string, SessionMeta> sessions_{};
     std::size_t next_rr_shard_{0};
 };

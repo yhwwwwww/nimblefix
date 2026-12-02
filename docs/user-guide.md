@@ -750,9 +750,15 @@ scfg.session_key = key;
 scfg.primary_endpoint = {"10.0.0.10", 19876};
 auto standby = ha::JournalReplicationStandby::start(scfg).value();
 
-// Controlled split-brain-free promotion on Standby:
-auto promoted = standby.promote().value(); // Flushes checkpoint and releases LOCK_EX
-// Start Engine / DirectInitiator on "./state/node-b" immediately with exact sequence & ResendRequest continuity!
+// Operational fencing contract: BEFORE calling promote(), stop/fence the former Primary
+// (preventing it from writing or reconnecting to venues/clients) and confirm the final
+// replicated cursor (e.g. primary.wait_caught_up(5000) or wait_replicated_record(final_id)).
+// `promote()` releases Standby's LOCAL LOCK_EX only; pass an optional pre-promote fencing
+// check callback to enforce external isolation before releasing the lock:
+auto promoted = standby.promote([&]() -> nf::Status {
+    return verify_former_primary_fenced(); // Return non-OK to abort promotion safely
+}).value();
+// Start Engine / DirectInitiator on "./state/node-b" (with the same session_key) with exact sequence & ResendRequest continuity!
 ```
 
 For planned failback after the former Primary recovers, start a `JournalReplicationPrimary` on the promoted Node B and start `JournalReplicationStandby` on Node A pointing at Node B with Node A's existing `journal_path`: Node A negotiates its last committed cursor, catches up only the delta records (`B -> A`), and promotes back cleanly with unbroken outbound history.

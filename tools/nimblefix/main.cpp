@@ -1030,6 +1030,145 @@ int inspect_journal(const Arguments &args) {
     return 0;
 }
 
+std::string canonical_tls(const nf::TlsConfig& tls) {
+    std::string out;
+    out += tls.enabled ? "1" : "0";
+    out += '|'; out += tls.ca_file.string();
+    out += '|'; out += tls.certificate_file.string();
+    out += '|'; out += tls.private_key_file.string();
+    out += '|'; out += tls.server_name;
+    out += '|'; out += tls.require_client_certificate ? "1" : "0";
+    out += '|'; out += std::to_string(tls.minimum_version);
+    out += '|'; out += std::to_string(tls.handshake_timeout_ms);
+    out += '|'; out += std::to_string(tls.max_certificate_bytes);
+    return out;
+}
+
+std::string canonical_sock(const nf::SocketOptions& so) {
+    return so.local_bind_ip + "|" + std::to_string(so.local_bind_port) + "|" +
+           std::to_string(so.so_busy_poll_us) + "|" + (so.tcp_quickack ? "1" : "0") + "|" +
+           std::to_string(so.send_buffer_bytes) + "|" + std::to_string(so.recv_buffer_bytes) + "|" +
+           (so.reuse_port ? "1" : "0");
+}
+
+std::string canonical_settings(const nf::SessionSettings& s) {
+    std::string out;
+    auto push = [&](std::string_view v) {
+        out += std::to_string(v.size());
+        out.push_back(':');
+        out.append(v);
+        out.push_back('|');
+    };
+    push(nf::begin_string(s.version));
+    push(s.qualifier);
+    push(s.default_appl_ver_id);
+    push(s.logon.username);
+    push(s.logon.password);
+    push(s.logon.request_sequence_reset ? "1" : "0");
+    out += std::to_string(s.logon.extra_fields.size()) + "#";
+    for (const auto& f : s.logon.extra_fields) {
+        push(std::to_string(f.tag));
+        push(f.value);
+        push(f.sensitive ? "1" : "0");
+    }
+    push(std::to_string(static_cast<unsigned>(s.authentication.method)));
+    push(s.authentication.username);
+    push(s.authentication.password);
+    push(s.authentication.require_tls ? "1" : "0");
+    push(s.schedule.enabled ? "1" : "0");
+    push(std::to_string(s.schedule.weekdays));
+    push(std::to_string(s.schedule.start_second_utc));
+    push(std::to_string(s.schedule.end_second_utc));
+    push(s.schedule.reset_on_schedule_boundary ? "1" : "0");
+    push(s.schedule.timezone);
+    out += std::to_string(s.schedule.windows.size()) + "#";
+    for (const auto& w : s.schedule.windows) {
+        out += std::to_string(w.weekdays) + "," + std::to_string(w.start_second) + "," +
+               std::to_string(w.end_second) + "," + std::to_string(static_cast<int>(w.start_weekday)) + "," +
+               std::to_string(static_cast<int>(w.end_weekday)) + "," + std::to_string(w.chain_group) + ";";
+    }
+    if (s.flow_control) {
+        const auto& fc = *s.flow_control;
+        out += "FC:" + std::to_string(fc.max_pending_messages) + "," + std::to_string(fc.max_pending_bytes) + "," +
+               std::to_string(fc.max_pending_inbound_messages) + "," + std::to_string(fc.max_pending_inbound_bytes) + "," +
+               std::to_string(fc.max_pending_age_ms) + "," + std::to_string(fc.max_delivery_age_ms) + "," +
+               std::to_string(fc.receive_pause_timeout_ms) + "," + std::to_string(fc.write_stall_ms) + "|";
+    } else {
+        out += "FC:none|";
+    }
+    out += (s.allow_sequence_reset ? "1" : "0");
+    out += (s.emit_last_processed_seq ? "1" : "0");
+    out += (s.check_sending_time ? "1" : "0");
+    out += "|" + std::to_string(s.max_sending_time_skew_ms) + "|" +
+           std::to_string(static_cast<unsigned>(s.timestamp_precision)) + "|" +
+           (s.verify_checksum ? "1" : "0") + "|" +
+           std::to_string(static_cast<unsigned>(s.unexpected_field_policy)) + "|";
+    push(s.schema != nullptr ? s.schema->fingerprint : std::string_view{"none"});
+    return out;
+}
+
+std::string canonical_initiator(const nf::InitiatorConfig& cfg) {
+    std::string out = "I|";
+    out += std::to_string(cfg.sender_comp_id.size()) + ":" + cfg.sender_comp_id + "|";
+    out += std::to_string(cfg.target_comp_id.size()) + ":" + cfg.target_comp_id + "|";
+    out += cfg.endpoint.host + ":" + std::to_string(cfg.endpoint.port) + "|";
+    out += std::to_string(cfg.endpoints.size()) + "#";
+    for (const auto& ep : cfg.endpoints) out += ep.host + ":" + std::to_string(ep.port) + ";";
+    const auto& cs = cfg.connection_strategy;
+    out += "|CS:" + std::to_string(static_cast<unsigned>(cs.policy)) + "," +
+           std::to_string(cs.initial_backoff_ms) + "," + std::to_string(cs.max_backoff_ms) + "," +
+           std::to_string(cs.backoff_multiplier) + "," + std::to_string(cs.max_retries) + "," +
+           (cs.reset_to_primary_on_success ? "1" : "0") + "," + (cs.immediate_failover ? "1" : "0") + "|";
+    out += canonical_sock(cfg.socket_options) + "|" + canonical_tls(cfg.tls) + "|" + canonical_settings(cfg.settings);
+    return out;
+}
+
+std::string canonical_acceptor(const nf::AcceptorConfig& cfg) {
+    std::string out = "A|";
+    out += std::to_string(cfg.listener.size()) + ":" + cfg.listener + "|";
+    out += std::to_string(cfg.local_comp_id.size()) + ":" + cfg.local_comp_id + "|";
+    out += std::to_string(cfg.remote_comp_id.size()) + ":" + cfg.remote_comp_id + "|";
+    out += canonical_settings(cfg.settings);
+    return out;
+}
+
+std::string canonical_engine_and_listeners(const nf::ConfigDocument& doc) {
+    std::string out;
+    const auto& e = doc.engine;
+    out += std::to_string(doc.version) + "|" + std::to_string(static_cast<unsigned>(doc.dispatch)) + "|" +
+           std::to_string(doc.shards) + "|" + (doc.isolate_handshakes ? "1" : "0") + "|" +
+           std::to_string(doc.handshake_cpu_core) + "|" + doc.control_socket.string() + "|";
+    for (int c : doc.cpu_cores) out += std::to_string(c) + ",";
+    out += "|ST:" + e.storage.directory.string() + "," + std::to_string(e.storage.journal_capacity_bytes) + "," +
+           std::to_string(e.storage.journal_max_records) + "," + std::to_string(e.storage.segment_bytes) + "," +
+           std::to_string(e.storage.max_segments) + "," + std::to_string(e.storage.retain_outbound_messages) + "," +
+           (e.storage.async_maintenance ? "1" : "0");
+    out += "|EN:" + std::to_string(e.heartbeat_ms) + "," + std::to_string(e.connect_timeout_ms) + "," +
+           std::to_string(e.reconnect_delay_ms) + "," + std::to_string(e.logon_timeout_ms) + "," +
+           std::to_string(e.write_stall_ms) + "," + std::to_string(e.logout_timeout_ms) + "," +
+           std::to_string(e.max_pending_age_ms) + "," + std::to_string(e.max_frame_bytes) + "," +
+           std::to_string(e.max_sessions) + "," + std::to_string(e.max_pending_connections) + "," +
+           std::to_string(e.cpu_core) + "," + e.telemetry_path.string() + "," +
+           (e.telemetry_stage_probes ? "1" : "0") + "," +
+           std::to_string(static_cast<unsigned>(e.io_backend.kind)) + "," +
+           std::to_string(static_cast<unsigned>(e.io_backend.idle_strategy)) + "," +
+           e.io_backend.tcpdirect_config.interface;
+    std::map<std::string, std::string> lmap;
+    for (const auto& l : doc.listeners) {
+        std::string ls = l.endpoint.host + ":" + std::to_string(l.endpoint.port) + "|" +
+                         canonical_tls(l.tls) + "|" + canonical_sock(l.socket_options) + "|" +
+                         std::to_string(l.accept_filter.max_connections_per_sec) + "," +
+                         std::to_string(l.accept_filter.burst_size) + "," +
+                         std::to_string(l.accept_filter.per_ip_max_connections_per_sec) + "," +
+                         std::to_string(l.accept_filter.per_ip_burst_size) + "|";
+        for (const auto& ip : l.accept_filter.ip_allowlist) ls += ip + ",";
+        lmap[l.name] = std::move(ls);
+    }
+    out += "|L:" + std::to_string(lmap.size()) + "#";
+    for (const auto& [k, v] : lmap) out += k + "=" + v + ";";
+    return out;
+}
+
 template <class EngineInstance>
 int run_engine_instance(EngineInstance &engine, const nf::ConfigDocument &configuration, const Arguments &args) {
     std::atomic<std::uint64_t> active{}, received{}, error_count{};
@@ -1091,9 +1230,10 @@ int run_engine_instance(EngineInstance &engine, const nf::ConfigDocument &config
     const auto start = std::chrono::steady_clock::now();
     std::set<std::string> published_listeners;
     std::map<std::string, nf::SessionState> displayed_states;
-    std::set<std::string> live_sessions;
-    for (const auto& s : configuration.initiators) live_sessions.insert(s.name);
-    for (const auto& s : configuration.acceptors) live_sessions.insert(s.name);
+    std::map<std::string, std::string> live_session_sigs;
+    for (const auto& s : configuration.initiators) live_session_sigs[s.name] = canonical_initiator(s);
+    for (const auto& s : configuration.acceptors) live_session_sigs[s.name] = canonical_acceptor(s);
+    const std::string active_engine_listener_sig = canonical_engine_and_listeners(configuration);
     std::vector<ApplicationSchema> reloaded_schemas;
 
     const std::filesystem::path control_path =
@@ -1141,7 +1281,7 @@ int run_engine_instance(EngineInstance &engine, const nf::ConfigDocument &config
                 "disconnected", "awaiting_logon", "active", "logout_pending", "closed", "failed"};
             std::string out = "{\"ok\":true,\"sessions\":[";
             bool first = true;
-            for (const auto& name : live_sessions) {
+            for (const auto& [name, _sig] : live_session_sigs) {
                 const auto snap_res = engine.snapshot(name);
                 if (!snap_res.ok()) continue;
                 const auto& s = snap_res.value();
@@ -1215,7 +1355,7 @@ int run_engine_instance(EngineInstance &engine, const nf::ConfigDocument &config
                 return status_json({nf::ErrorCode::invalid_value}, "missing session name");
             const auto st = engine.remove_session(parts[1]);
             if (st.ok()) {
-                live_sessions.erase(std::string{parts[1]});
+                live_session_sigs.erase(std::string{parts[1]});
                 displayed_states.erase(std::string{parts[1]});
             }
             return status_json(st, parts[1]);
@@ -1234,6 +1374,10 @@ int run_engine_instance(EngineInstance &engine, const nf::ConfigDocument &config
                 return "{\"ok\":false,\"command\":\"reload\",\"error\":\"schema validation failed\"}";
             }
             nf::ConfigDocument doc = *loaded.document;
+            if (canonical_engine_and_listeners(doc) != active_engine_listener_sig) {
+                return "{\"ok\":false,\"command\":\"reload\",\"requires_restart\":true,"
+                       "\"error\":\"engine or listener configuration changed; restart required\"}";
+            }
             const auto apply_binding = [&](const std::string& name, nf::SessionSettings& settings) {
                 ResolvedSchemaBinding binding = reload_schema.engine_default;
                 if (const auto it = reload_schema.session_overrides.find(name);
@@ -1251,18 +1395,19 @@ int run_engine_instance(EngineInstance &engine, const nf::ConfigDocument &config
             for (const auto& s : doc.acceptors) desired.insert(s.name);
 
             std::vector<std::string> added;
+            std::vector<std::string> updated;
             std::vector<std::string> removed;
             std::vector<std::string> err_msgs;
             std::size_t unchanged = 0;
 
             std::vector<std::string> to_remove;
-            for (const auto& existing : live_sessions) {
+            for (const auto& [existing, _sig] : live_session_sigs) {
                 if (!desired.contains(existing)) to_remove.push_back(existing);
             }
             for (const auto& name : to_remove) {
                 const auto st = engine.remove_session(name);
                 if (st.ok()) {
-                    live_sessions.erase(name);
+                    live_session_sigs.erase(name);
                     displayed_states.erase(name);
                     removed.push_back(name);
                 } else {
@@ -1270,38 +1415,79 @@ int run_engine_instance(EngineInstance &engine, const nf::ConfigDocument &config
                 }
             }
             for (const auto& init_cfg : doc.initiators) {
-                if (live_sessions.contains(init_cfg.name)) {
-                    ++unchanged;
+                const std::string new_sig = canonical_initiator(init_cfg);
+                if (const auto it = live_session_sigs.find(init_cfg.name); it != live_session_sigs.end()) {
+                    if (it->second == new_sig) {
+                        ++unchanged;
+                        continue;
+                    }
+                    const auto rm_st = engine.remove_session(init_cfg.name);
+                    if (!rm_st.ok()) {
+                        err_msgs.push_back("update(remove) " + init_cfg.name + ": " + std::string{rm_st.message()});
+                        continue;
+                    }
+                    live_session_sigs.erase(it);
+                    displayed_states.erase(init_cfg.name);
+                    const auto add_st = engine.add_initiator(init_cfg);
+                    if (add_st.ok()) {
+                        live_session_sigs[init_cfg.name] = new_sig;
+                        updated.push_back(init_cfg.name);
+                    } else {
+                        err_msgs.push_back("update(add) " + init_cfg.name + ": " + std::string{add_st.status().message()});
+                    }
                     continue;
                 }
                 const auto st = engine.add_initiator(init_cfg);
                 if (st.ok()) {
-                    live_sessions.insert(init_cfg.name);
+                    live_session_sigs[init_cfg.name] = new_sig;
                     added.push_back(init_cfg.name);
                 } else {
                     err_msgs.push_back("add " + init_cfg.name + ": " + std::string{st.status().message()});
                 }
             }
             for (const auto& acc_cfg : doc.acceptors) {
-                if (live_sessions.contains(acc_cfg.name)) {
-                    ++unchanged;
+                const std::string new_sig = canonical_acceptor(acc_cfg);
+                if (const auto it = live_session_sigs.find(acc_cfg.name); it != live_session_sigs.end()) {
+                    if (it->second == new_sig) {
+                        ++unchanged;
+                        continue;
+                    }
+                    const auto rm_st = engine.remove_session(acc_cfg.name);
+                    if (!rm_st.ok()) {
+                        err_msgs.push_back("update(remove) " + acc_cfg.name + ": " + std::string{rm_st.message()});
+                        continue;
+                    }
+                    live_session_sigs.erase(it);
+                    displayed_states.erase(acc_cfg.name);
+                    const auto add_st = engine.add_acceptor(acc_cfg);
+                    if (add_st.ok()) {
+                        live_session_sigs[acc_cfg.name] = new_sig;
+                        updated.push_back(acc_cfg.name);
+                    } else {
+                        err_msgs.push_back("update(add) " + acc_cfg.name + ": " + std::string{add_st.status().message()});
+                    }
                     continue;
                 }
                 const auto st = engine.add_acceptor(acc_cfg);
                 if (st.ok()) {
-                    live_sessions.insert(acc_cfg.name);
+                    live_session_sigs[acc_cfg.name] = new_sig;
                     added.push_back(acc_cfg.name);
                 } else {
                     err_msgs.push_back("add " + acc_cfg.name + ": " + std::string{st.status().message()});
                 }
             }
-            if (!added.empty()) reloaded_schemas.push_back(std::move(reload_schema));
+            if (!added.empty() || !updated.empty()) reloaded_schemas.push_back(std::move(reload_schema));
 
             std::string out = std::string{"{\"ok\":"} + (err_msgs.empty() ? "true" : "false") +
                               ",\"command\":\"reload\",\"added\":[";
             for (std::size_t i = 0; i < added.size(); ++i) {
                 if (i != 0) out.push_back(',');
                 out += quote(added[i]);
+            }
+            out += "],\"updated\":[";
+            for (std::size_t i = 0; i < updated.size(); ++i) {
+                if (i != 0) out.push_back(',');
+                out += quote(updated[i]);
             }
             out += "],\"removed\":[";
             for (std::size_t i = 0; i < removed.size(); ++i) {
@@ -1357,7 +1543,7 @@ int run_engine_instance(EngineInstance &engine, const nf::ConfigDocument &config
             else std::cout << snapshot.name << ": " << state << " generation=" << snapshot.generation << '\n';
             std::cout.flush();
         };
-        for (const auto& name : live_sessions) publish_state(name);
+        for (const auto& [name, _sig] : live_session_sigs) publish_state(name);
         const auto current = active.load(std::memory_order_relaxed);
         if (current != displayed_active) {
             if (args.json)

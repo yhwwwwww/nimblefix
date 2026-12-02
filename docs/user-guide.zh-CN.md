@@ -747,9 +747,13 @@ scfg.session_key = key;
 scfg.primary_endpoint = {"10.0.0.10", 19876};
 auto standby = ha::JournalReplicationStandby::start(scfg).value();
 
-// 备节点受控升主（无脑裂切换）：
-auto promoted = standby.promote().value(); // 刷写 checkpoint 并释放 LOCK_EX
-// 随后直接在 "./state/node-b" 启动 Engine / DirectInitiator，无缝继承序列号与 ResendRequest 历史！
+// 运维隔离契约：调用 promote() 之前，必须先由外部部署/编排层停止并隔离旧主（阻止其继续写入或重连交易所），
+// 并确认最终复制位点已追平（例如先停写再调用 primary.wait_caught_up(5000) 或 wait_replicated_record(final_id)）。
+// `promote()` 仅释放备端本机 LOCK_EX，可传入可选前置隔离校验回调在释放锁前强制确认旧主已下线：
+auto promoted = standby.promote([&]() -> nf::Status {
+    return verify_former_primary_fenced(); // 返回非 OK 将中止升主，备节点保持在线复制
+}).value();
+// 随后直接在 "./state/node-b" 启动 Engine / DirectInitiator（默认共享同一碰撞免疫 session_key），无缝继承序列号与 ResendRequest 历史！
 ```
 
 当原主节点（Node A）修复准备计划内回切时，只需在已升主的 Node B 上启动 `JournalReplicationPrimary`，并在 Node A 上以 `JournalReplicationStandby` 身份复用原有 `journal_path` 指向 Node B：Node A 会自动上报其故障前的已提交位点，仅反向追平增量日志（`B -> A`），追平后调用 `promote()` 即可带着完整连续的双向序列号与重传历史无损回切。

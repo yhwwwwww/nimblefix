@@ -1352,22 +1352,7 @@ bool same_identity_options(const SessionSettings& first, const SessionSettings& 
 
 std::string stable_session_key(std::string_view first, std::string_view second,
     const SessionSettings& settings) {
-    std::string key{begin_string(settings.version)};
-    key.push_back('|');
-    key.append(std::to_string(first.size()));
-    key.push_back(':');
-    key.append(first);
-    key.push_back('|');
-    key.append(std::to_string(second.size()));
-    key.push_back(':');
-    key.append(second);
-    if (!settings.qualifier.empty()) {
-        key.push_back('|');
-        key.append(std::to_string(settings.qualifier.size()));
-        key.push_back(':');
-        key.append(settings.qualifier);
-    }
-    return key;
+    return make_session_key(settings.version, first, second, settings.qualifier);
 }
 
 Status field_value(const FlatMessageView& message, std::uint32_t tag,
@@ -1423,6 +1408,10 @@ struct SessionControl {
     std::atomic<std::size_t> active_endpoint_index{0};
     std::atomic<std::uint64_t> unexpected_fields{0};
     std::atomic<bool> deactivated{false};
+    std::atomic<bool> removed{false};
+    std::vector<LengthDataPair> wire_hint_pairs{};
+    WireHints wire_hints{};
+    bool verify_checksum{true};
     TelemetrySessionSlot* telemetry_slot{nullptr};
     bool prestart_admin_reset{};
     std::string prestart_admin_reset_reason;
@@ -2139,6 +2128,25 @@ struct EngineRuntime::Impl {
         std::string name, std::string local_comp, std::string remote_comp, const SessionSettings& settings) {
         auto control = std::make_shared<SessionControl>();
         control->name = name;
+        control->verify_checksum = settings.verify_checksum;
+        const auto session_hints = settings.schema_wire_hints.length_data_pairs;
+        if (!session_hints.empty()) {
+            control->wire_hint_pairs.reserve(wire_hint_pairs.size() + session_hints.size());
+            control->wire_hint_pairs.insert(control->wire_hint_pairs.end(),
+                wire_hint_pairs.begin(), wire_hint_pairs.end());
+            for (const auto& pair : session_hints) {
+                const bool exists = std::any_of(control->wire_hint_pairs.begin(), control->wire_hint_pairs.end(),
+                    [&pair](const LengthDataPair& item) {
+                        return item.length_tag == pair.length_tag && item.data_tag == pair.data_tag;
+                    });
+                if (!exists) control->wire_hint_pairs.push_back(pair);
+            }
+            if (const auto pv = prevalidate_wire_hints(control->wire_hint_pairs); pv.ok()) {
+                control->wire_hints = pv.value();
+            } else {
+                control->wire_hints = WireHints{control->wire_hint_pairs};
+            }
+        }
         const auto max_pending_age_ms = settings.flow_control
             ? settings.flow_control->max_pending_age_ms : config.max_pending_age_ms;
         const SchemaDescriptor* eff_schema = settings.schema != nullptr ? settings.schema : schema;
@@ -2413,13 +2421,14 @@ struct EngineRuntime::Impl {
                         ? active_callback(context) : Status::success();
                     accepted_sends = context.accepted_sends();
                 } else {
+                    const WireHints eff_hints = task.session->wire_hint_pairs.empty()
+                        ? wire_hints : task.session->wire_hints;
+                    const CodecLimits eff_limits{config.max_frame_bytes, task.session->verify_checksum};
                     FrameView frame{};
-                    callback_status = inspect_frame(wire, frame, wire_hints,
-                        CodecLimits{config.max_frame_bytes});
+                    callback_status = inspect_frame(wire, frame, eff_hints, eff_limits);
                     FlatMessageView message{};
                     if (callback_status.ok()) callback_status = parse_flat(frame,
-                        std::span<FieldView>{fields.data(), fields.size()}, message, wire_hints,
-                        CodecLimits{config.max_frame_bytes});
+                        std::span<FieldView>{fields.data(), fields.size()}, message, eff_hints, eff_limits);
                     if (callback_status.ok()) {
                         auto wall = wall_timestamp();
                         SessionContext context{task.session->sender, &queued_context_send,
@@ -2706,13 +2715,23 @@ struct EngineRuntime::Impl {
         if (!queued) return;
         DeliveryCompletion completion{};
         while (pop_worker_completion(completion)) {
-            if (!completion.session) continue;
-            if (completion.session->pending_completion) {
-                worker_failure.store(true, std::memory_order_release);
-                stopping.store(true, std::memory_order_release);
+            auto target = std::move(completion.session);
+            if (!target) continue;
+            // Discard late completions for dynamically removed sessions without creating
+            // a SessionControl -> pending_completion cycle or committing delivery markers.
+            if (target->removed.load(std::memory_order_acquire)) {
+                target->callback_in_flight.store(false, std::memory_order_release);
+                completion = DeliveryCompletion{};
                 continue;
             }
-            completion.session->pending_completion = std::move(completion);
+            if (target->pending_completion) {
+                worker_failure.store(true, std::memory_order_release);
+                stopping.store(true, std::memory_order_release);
+                completion = DeliveryCompletion{};
+                continue;
+            }
+            // completion.session is already moved-from (null), preventing any self-reference cycle.
+            target->pending_completion = std::move(completion);
         }
         if (worker_failure.load(std::memory_order_acquire)) {
             fatal_status = Status{ErrorCode::callback_failed};
@@ -4921,7 +4940,11 @@ struct EngineRuntime::Impl {
         for (std::size_t i = 0; i < initiators.size(); ++i) {
             if (initiators[i].name != session_name) continue;
             auto ctrl = initiator_sessions[i];
-            if (ctrl && ctrl->sender) ctrl->sender->mark_stopped();
+            if (ctrl) {
+                ctrl->removed.store(true, std::memory_order_release);
+                ctrl->pending_completion.reset();
+                if (ctrl->sender) ctrl->sender->mark_stopped();
+            }
             if (running_now) {
                 for (auto& p : peers) {
                     if (p && !p->closed && p->initiator && p->name == session_name) {
@@ -4950,7 +4973,11 @@ struct EngineRuntime::Impl {
         for (std::size_t i = 0; i < acceptors.size(); ++i) {
             if (acceptors[i].config.name != session_name) continue;
             auto ctrl = acceptors[i].session;
-            if (ctrl && ctrl->sender) ctrl->sender->mark_stopped();
+            if (ctrl) {
+                ctrl->removed.store(true, std::memory_order_release);
+                ctrl->pending_completion.reset();
+                if (ctrl->sender) ctrl->sender->mark_stopped();
+            }
             if (running_now && acceptors[i].active != nullptr && !acceptors[i].active->closed) {
                 Peer* active = acceptors[i].active;
                 active->acceptor_index = no_index;

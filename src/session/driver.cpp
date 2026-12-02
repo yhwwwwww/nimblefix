@@ -400,13 +400,18 @@ struct SessionDriver::Impl {
                 }
                 if (ack != nullptr) {
                     std::uint64_t parsed_ack{};
-                    if (!parse_unsigned(ack->value, parsed_ack) || parsed_ack < scanned_ack ||
+                    bool dup_poss = false;
+                    const auto* poss = unique_field(message, tag::poss_dup_flag, dup_poss);
+                    const bool is_poss_dup = !dup_poss && poss != nullptr && poss->value == "Y";
+                    if (!parse_unsigned(ack->value, parsed_ack) ||
+                        (!is_poss_dup && parsed_ack < scanned_ack) ||
                         (record.epoch == current_epoch && parsed_ack > current_max_outbound)) {
                         recovery_status = Status{ErrorCode::corrupt_store, tag::last_msg_seq_num_processed};
                         break;
                     }
-                    scanned_ack = parsed_ack;
-                    if (record.epoch == current_epoch) current_epoch_ack = parsed_ack;
+                    if (parsed_ack > scanned_ack) scanned_ack = parsed_ack;
+                    if (record.epoch == current_epoch && parsed_ack > current_epoch_ack)
+                        current_epoch_ack = parsed_ack;
                 }
             }
             if (record.kind != RecordKind::inbound || journal.has_delivery(record.id)) continue;
@@ -2651,9 +2656,13 @@ struct SessionDriver::Impl {
         if (parsed_ack_candidate) {
             const auto last_outbound = journal.next_outbound_seq() == 0
                 ? 0 : journal.next_outbound_seq() - 1;
-            if (*parsed_ack_candidate < peer_ack_seq || *parsed_ack_candidate > last_outbound)
+            const bool allow_older_ack = deferred_logon || poss_dup;
+            if ((!allow_older_ack && *parsed_ack_candidate < peer_ack_seq) ||
+                *parsed_ack_candidate > last_outbound)
                 return fail(Status{ErrorCode::protocol_error, tag::last_msg_seq_num_processed});
-            inbound_peer_ack = parsed_ack_candidate;
+            inbound_peer_ack = deferred_logon
+                ? std::optional<std::uint64_t>{std::max(peer_ack_seq, *parsed_ack_candidate)}
+                : parsed_ack_candidate;
         }
         if (disposition.inbound == detail::InboundDisposition::gap) {
             callback_now_ms = now_ms;
@@ -2695,7 +2704,7 @@ struct SessionDriver::Impl {
                 (void)remember_inbound(inbound_id, stored_payload.size(), true, true);
             }
         }
-        if (inbound_peer_ack) peer_ack_seq = *inbound_peer_ack;
+        if (inbound_peer_ack && *inbound_peer_ack > peer_ack_seq) peer_ack_seq = *inbound_peer_ack;
 
         const bool merged_gapfill_covered_deferred_logon =
             (sequence_reset_event || gapfill_event) && deferred_logon_pending &&

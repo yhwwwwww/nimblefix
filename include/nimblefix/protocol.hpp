@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <initializer_list>
+#include <string>
 #include <string_view>
 
 #include "status.hpp"
@@ -215,6 +216,30 @@ enum class TimestampPrecision : std::uint8_t {
     if (text == "us" || text == "microseconds") return TimestampPrecision::microseconds;
     if (text == "ns" || text == "nanoseconds") return TimestampPrecision::nanoseconds;
     return Status{ErrorCode::invalid_config};
+}
+
+// Collision-free, length-prefixed session identity key shared uniformly across
+// DirectInitiator, Engine, ShardedEngine, and nimblefix_ha.
+[[nodiscard]] inline std::string make_session_key(FixVersion version,
+                                                  std::string_view local_comp_id,
+                                                  std::string_view remote_comp_id,
+                                                  std::string_view qualifier = {}) {
+    std::string key{begin_string(version)};
+    key.push_back('|');
+    key.append(std::to_string(local_comp_id.size()));
+    key.push_back(':');
+    key.append(local_comp_id);
+    key.push_back('|');
+    key.append(std::to_string(remote_comp_id.size()));
+    key.push_back(':');
+    key.append(remote_comp_id);
+    if (!qualifier.empty()) {
+        key.push_back('|');
+        key.append(std::to_string(qualifier.size()));
+        key.push_back(':');
+        key.append(qualifier);
+    }
+    return key;
 }
 
 } // namespace nimblefix

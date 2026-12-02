@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -14,14 +15,15 @@
 
 namespace nimblefix::ha {
 
-// Computes the exact session key format used by Engine / ShardedEngine / SessionDriver.
+// Computes the exact collision-free session key format used uniformly by
+// DirectInitiator, Engine, ShardedEngine, and SessionDriver.
 [[nodiscard]] std::string session_key(FixVersion version,
                                       std::string_view local_comp_id,
                                       std::string_view remote_comp_id,
                                       std::string_view qualifier = {});
 
-// Computes the exact segmented .nfxj journal path used by Engine / ShardedEngine / SessionDriver
-// under `storage_directory` for the given `session_key`.
+// Computes the exact segmented .nfxj journal path used by DirectInitiator, Engine,
+// ShardedEngine, and SessionDriver under `storage_directory` for `session_key`.
 [[nodiscard]] std::filesystem::path session_journal_path(
     const std::filesystem::path& storage_directory,
     std::string_view session_key);
@@ -70,8 +72,8 @@ struct PrimaryReplicationStatus {
 
 // Primary-side lock-free .nfxj journal stream server (optional Layer 3 module `nimblefix_ha`).
 // Tails the Primary's segmented .nfxj journal using O_RDONLY JournalTailer and streams every
-// committed record (inbound, outbound, delivery, epoch_reset) over a CRC32C-framed TCP stream
-// to a connected Standby sink. Supports both zero-overhead async replication and sync-ack waits.
+// committed record (inbound, outbound, delivery, epoch_reset) plus Primary retention watermarks
+// over a CRC32C-framed TCP stream to a connected Standby sink.
 class JournalReplicationPrimary {
 public:
     JournalReplicationPrimary() noexcept;
@@ -91,7 +93,7 @@ public:
     [[nodiscard]] PrimaryReplicationStatus status() const noexcept;
 
     // Blocks until Standby has persisted and acknowledged at least `(epoch, outbound_seq)`
-    // (or any higher epoch). Returns ErrorCode::not_ready / write_stalled if timed out or stopped.
+    // (or any higher epoch). Returns ErrorCode::write_stalled on timeout or engine_stopped if stopped.
     [[nodiscard]] Status wait_replicated_outbound(std::uint32_t epoch,
                                                   std::uint64_t outbound_seq,
                                                   std::uint32_t timeout_ms) const noexcept;
@@ -106,7 +108,10 @@ public:
     [[nodiscard]] Status wait_replicated_record(RecordId source_id,
                                                 std::uint32_t timeout_ms) const noexcept;
 
-    // Blocks until Standby is connected and has acknowledged Primary's latest observed cursor.
+    // Synchronization barrier: immediately wakes the replication thread, forces a fresh
+    // JournalTailer scan to the live head committed prior to this call, streams any pending
+    // records, and blocks until Standby has persisted and acknowledged through that head.
+    // For planned switchover, stop Primary writes first so no new records arrive concurrently.
     [[nodiscard]] Status wait_caught_up(std::uint32_t timeout_ms) const noexcept;
 
     // Mode-aware sync-ack helper: returns immediately in ReplicationMode::async, or waits for
@@ -123,7 +128,7 @@ private:
 
 struct StandbyReplicationConfig {
     // Full path to the Standby session's local .nfxj journal file.
-    // For Engine/ShardedEngine failover, use ha::session_journal_path(storage_dir, key).
+    // For Engine/ShardedEngine/DirectInitiator failover, use ha::session_journal_path(storage_dir, key).
     std::filesystem::path journal_path{};
     // Session key (must match Primary's session_key).
     std::string session_key{};
@@ -133,10 +138,14 @@ struct StandbyReplicationConfig {
     std::size_t max_records{65'536};
     std::size_t segment_bytes{1024U * 1024U};
     std::size_t max_segments{0};
+    // Optional local outbound retention window on Standby (0 = mirror Primary's retention watermark).
+    // When non-zero, Standby keeps at least the most recent `retain_outbound_messages` outbound
+    // records and advances retention once Primary's watermark allows (or independently when set).
+    std::size_t retain_outbound_messages{0};
     // Reconnect delay (ms) after connection loss or Primary restart.
     std::uint32_t reconnect_delay_ms{100};
     std::uint32_t connect_timeout_ms{5000};
-    // Publish a Standby checkpoint every N applied records (0 = only on promote/stop).
+    // Publish a Standby checkpoint every N applied records (0 = only on promote/stop/retention).
     std::uint32_t checkpoint_every_records{256};
 };
 
@@ -148,6 +157,7 @@ struct StandbyReplicationStatus {
     std::uint64_t next_inbound_seq{1};
     std::uint64_t next_outbound_seq{1};
     std::uint64_t completed_inbound_seq{0};
+    std::uint64_t lowest_retained_outbound_seq{1};
     std::uint64_t applied_records{0};
     std::uint64_t skipped_duplicates{0};
     Status last_error{};
@@ -165,9 +175,16 @@ struct StandbyPromotionResult {
 
 // Standby-side .nfxj journal sink (optional Layer 3 module `nimblefix_ha`).
 // Connects to a Primary replication stream, negotiates its exact last committed cursor
-// (supporting both cold start and reverse failback catch-up B -> A), applies every record
-// idempotently into Standby's local .nfxj journal, and supports split-brain-free controlled
-// promotion via promote().
+// (supporting both cold start and reverse failback catch-up B -> A), applies records and
+// Primary retention watermarks idempotently into Standby's local .nfxj journal, and supports
+// operator-controlled promotion via promote().
+//
+// Operational fencing contract: `nimblefix_ha` intentionally does NOT implement distributed
+// leader election (Raft/Paxos). `promote()` only stops local replication, flushes Standby's
+// checkpoint, and releases Standby's local LOCK_EX file lock. To guarantee single-primary
+// safety across hosts, the deployment/orchestration layer MUST fence or stop the former
+// Primary (preventing it from writing or reconnecting to venues/clients) and confirm the
+// desired replicated cursor before promoting—optionally enforced via `pre_promote_fence`.
 class JournalReplicationStandby {
 public:
     JournalReplicationStandby() noexcept;
@@ -180,11 +197,14 @@ public:
     [[nodiscard]] static Result<JournalReplicationStandby> start(
         StandbyReplicationConfig config) noexcept;
 
-    // Controlled split-brain-free promotion: cleanly stops receiving Primary updates,
-    // flushes maintenance & checkpoint, and releases the local Journal LOCK_EX file lock
-    // so an Engine / ShardedEngine / DirectInitiator can immediately take over the journal
-    // with uninterrupted sequence numbers and full ResendRequest history.
-    [[nodiscard]] Result<StandbyPromotionResult> promote() noexcept;
+    // Operator-controlled promotion:
+    // 1. If `pre_promote_fence` is provided, invokes it first to verify external Primary fencing.
+    //    If it returns a non-OK Status, promotion aborts immediately and Standby keeps replicating.
+    // 2. Cleanly stops receiving Primary updates, flushes maintenance & checkpoint, and releases
+    //    Standby's local Journal LOCK_EX file lock so an Engine / ShardedEngine / DirectInitiator
+    //    can immediately take over the journal with uninterrupted sequences and ResendRequest history.
+    [[nodiscard]] Result<StandbyPromotionResult> promote(
+        std::function<Status()> pre_promote_fence = {}) noexcept;
 
     void stop() noexcept;
 

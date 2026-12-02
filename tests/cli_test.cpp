@@ -552,6 +552,53 @@ int main(int argc, char** argv) {
                     CHECK(r2.has_value() && (*r2)["35"] == "A");
                 }
 
+                // 4b (R9): modifying an existing session's settings must report "updated", NOT "unchanged"!
+                write_cfg(ctl_cfg,
+                    "version = 1\n"
+                    "[engine]\n"
+                    "dispatch = \"inline\"\n"
+                    "schema = \"none\"\n"
+                    "[engine.storage]\n"
+                    "directory = \"" + ctl_store.string() + "\"\n"
+                    "confirmation = \"appended\"\n"
+                    "[[listeners]]\n"
+                    "name = \"main\"\n"
+                    "endpoint = \"127.0.0.1:0\"\n"
+                    "[[sessions]]\n"
+                    "name = \"s2\"\n"
+                    "role = \"acceptor\"\n"
+                    "listener = \"main\"\n"
+                    "transport = \"FIX.4.4\"\n"
+                    "local_comp_id = \"GW\"\n"
+                    "remote_comp_id = \"CL2_UPDATED\"\n");
+                const auto rel_upd = exec_cli(binary, root, {"ctl", "--socket", ctl_sock.string(), "reload"}).stdout_text;
+                CHECK(rel_upd.find("\"ok\":true") != std::string::npos);
+                CHECK(rel_upd.find("\"updated\":[\"s2\"]") != std::string::npos);
+                CHECK(rel_upd.find("\"unchanged\":0") != std::string::npos);
+
+                // 4c (R9): changing engine/listener config must return ok:false with requires_restart:true!
+                write_cfg(ctl_cfg,
+                    "version = 1\n"
+                    "[engine]\n"
+                    "dispatch = \"queued\"\n"
+                    "schema = \"none\"\n"
+                    "[engine.storage]\n"
+                    "directory = \"" + ctl_store.string() + "\"\n"
+                    "confirmation = \"appended\"\n"
+                    "[[listeners]]\n"
+                    "name = \"main\"\n"
+                    "endpoint = \"127.0.0.1:0\"\n"
+                    "[[sessions]]\n"
+                    "name = \"s2\"\n"
+                    "role = \"acceptor\"\n"
+                    "listener = \"main\"\n"
+                    "transport = \"FIX.4.4\"\n"
+                    "local_comp_id = \"GW\"\n"
+                    "remote_comp_id = \"CL2_UPDATED\"\n");
+                const auto rel_restart = exec_cli(binary, root, {"ctl", "--socket", ctl_sock.string(), "reload"}, 1).stdout_text;
+                CHECK(rel_restart.find("\"ok\":false") != std::string::npos);
+                CHECK(rel_restart.find("\"requires_restart\":true") != std::string::npos);
+
                 // 5. remove-session s2
                 const auto rm = exec_cli(binary, root, {
                     "ctl", "--socket", ctl_sock.string(), "remove-session", "--session", "s2"}).stdout_text;

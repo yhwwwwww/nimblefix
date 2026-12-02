@@ -521,6 +521,231 @@ void test_sharded_handshake_isolation_and_dynamic_sessions() {
     if (g_failures == 0) std::cout << "[PASS] ShardedEngine handshake isolation + dynamic runtime sessions\n";
 }
 
+// ---------------------------------------------------------------------------
+// 5. Regression tests for R1 (deferred Logon 369 + recovery), R6 (Queued per-session
+//    verify_checksum & custom LENGTH/DATA), R7 (ShardedEngine concurrent add race),
+//    and R8 (Queued remove_session during in-flight callback LSan zero-leak).
+// ---------------------------------------------------------------------------
+void test_review_r1_r6_r7_r8_regressions() {
+    // R1: Offline high-seq Logon(369=0) + GapFill(369=2) + deferred Logon + journal reopen recovery!
+    {
+        TempDir dir;
+        nf::SessionConfig cfg;
+        cfg.role = nf::SessionRole::acceptor;
+        cfg.name = "R1_SRV";
+        cfg.storage_directory = dir.path;
+        cfg.session_key = nf::make_session_key(nf::FixVersion::fix44, "R1_SRV", "R1_CLI");
+        cfg.local_comp_id = "R1_SRV";
+        cfg.remote_comp_id = "R1_CLI";
+        cfg.settings.emplace();
+        cfg.settings->check_sending_time = false;
+
+        auto make_wire = [](const std::string& body) {
+            std::string res = "8=FIX.4.4\0019=" + std::to_string(body.size()) + "\001" + body;
+            unsigned sum = 0;
+            for (unsigned char c : res) sum += c;
+            sum &= 255;
+            res += "10=";
+            res.push_back(static_cast<char>('0' + sum / 100));
+            res.push_back(static_cast<char>('0' + sum / 10 % 10));
+            res.push_back(static_cast<char>('0' + sum % 10));
+            res.push_back('\001');
+            return res;
+        };
+
+        {
+            auto drv = nf::SessionDriver::create(cfg).value();
+            constexpr std::string_view t0 = "20261203-00:00:00.000";
+            CHECK(drv.connected(1000, t0).ok());
+            const auto logon = make_wire(
+                "35=A\00149=R1_CLI\00156=R1_SRV\00134=3\00152=20261203-00:00:00.000\001369=0\00198=0\001108=30\001");
+            CHECK(drv.receive(logon, 1001, t0).ok());
+            const auto sink = +[](void*, std::span<const char> bytes) noexcept -> nf::WriteResult {
+                return {bytes.size(), false, nf::Status::success()};
+            };
+            CHECK(drv.flush(sink, nullptr, 1002, 65536).ok());
+            const auto gf = make_wire(
+                "35=4\00149=R1_CLI\00156=R1_SRV\00134=1\00152=20261203-00:00:00.000\00143=Y\001"
+                "122=20261203-00:00:00.000\001369=2\001123=Y\00136=3\001");
+            const auto g = drv.receive(gf, 1003, t0);
+            CHECK(g.ok());
+            CHECK(drv.state() == nf::SessionState::active);
+        }
+        // Reopen journal on restart to prove persisted deferred Logon passes monotonic 369 recovery scan!
+        auto reopened = nf::SessionDriver::create(cfg);
+        CHECK(reopened.ok());
+        CHECK(reopened.value().next_inbound_seq() == 4);
+    }
+
+    // R6: Queued worker inherits per-session verify_checksum=false and custom LENGTH/DATA pairs!
+    {
+        TempDir dir_srv;
+        static constexpr nf::LengthDataPair kCustomPairs[]{{9050, 9051}};
+        nf::EngineConfig scfg{};
+        scfg.storage.directory = dir_srv.path;
+        auto server = nf::Engine<nf::FlatSchema, nf::Queued>::create(scfg).value();
+
+        std::atomic<int> received{0};
+        std::string captured_raw_data;
+        std::mutex cap_mu;
+        CHECK(server.on_message([&](nf::SessionContext&, const nf::FlatMessageView& msg) {
+            if (const auto f = msg.find_unique(9051); f.ok()) {
+                std::lock_guard lock(cap_mu);
+                captured_raw_data.assign(f.value().value);
+            }
+            received.fetch_add(1, std::memory_order_relaxed);
+            return nf::Status::success();
+        }).ok());
+        CHECK(server.add_listener({"L", {"127.0.0.1", 0}}).ok());
+        nf::AcceptorConfig acfg{};
+        acfg.name = "Q_CUSTOM";
+        acfg.listener = "L";
+        acfg.local_comp_id = "QSRV";
+        acfg.remote_comp_id = "QCLI";
+        acfg.settings.verify_checksum = false;
+        acfg.settings.check_sending_time = false;
+        acfg.settings.schema_wire_hints = nf::WireHints{kCustomPairs};
+        CHECK(server.add_acceptor(acfg).ok());
+
+        std::thread st([&] { (void)server.run(); });
+        const std::uint16_t port = wait_listener_port(server, "L");
+        CHECK(port != 0);
+
+        auto make_raw = [](const std::string& body, bool corrupt_cs) {
+            std::string res = "8=FIX.4.4\0019=" + std::to_string(body.size()) + "\001" + body;
+            unsigned sum = 0;
+            for (unsigned char c : res) sum += c;
+            if (corrupt_cs) sum = (sum + 1) & 255;
+            else sum &= 255;
+            res += "10=";
+            res.push_back(static_cast<char>('0' + sum / 100));
+            res.push_back(static_cast<char>('0' + sum / 10 % 10));
+            res.push_back(static_cast<char>('0' + sum % 10));
+            res.push_back('\001');
+            return res;
+        };
+
+        const int fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        CHECK(fd >= 0);
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(port);
+        ::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+        CHECK(::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+        const auto logon = make_raw("35=A\00149=QCLI\00156=QSRV\00134=1\00152=20261203-00:00:00.000\00198=0\001108=30\001", true);
+        const auto order = make_raw("35=D\00149=QCLI\00156=QSRV\00134=2\00152=20261203-00:00:00.000\00111=O1\0019050=5\0019051=ab\001cd\001", true);
+        CHECK(::send(fd, logon.data(), logon.size(), MSG_NOSIGNAL) == static_cast<ssize_t>(logon.size()));
+        CHECK(wait_state(server, "Q_CUSTOM", nf::SessionState::active));
+        CHECK(::send(fd, order.data(), order.size(), MSG_NOSIGNAL) == static_cast<ssize_t>(order.size()));
+        {
+            const auto d = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            while (received.load() < 1 && std::chrono::steady_clock::now() < d)
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        CHECK(received.load() == 1);
+        {
+            std::lock_guard lock(cap_mu);
+            CHECK(captured_raw_data == std::string_view("ab\001cd", 5));
+        }
+        ::close(fd);
+        server.request_stop();
+        st.join();
+    }
+
+    // R7: Concurrent ShardedEngine add_initiator with same name must allow at most 1 success!
+    {
+        TempDir dir;
+        nf::ShardedEngineConfig scfg{};
+        scfg.shard_count = 2;
+        scfg.base.storage.directory = dir.path;
+        scfg.base.max_sessions = 64;
+        auto sharded = nf::ShardedEngine<nf::FlatSchema, nf::Inline>::create(scfg).value();
+        CHECK(sharded.on_message([](nf::SessionContext&, const nf::FlatMessageView&) {
+            return nf::Status::success();
+        }).ok());
+        std::thread owner([&] { (void)sharded.run(); });
+        while (!sharded.running()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        for (int i = 0; i < 16; ++i) {
+            const std::string name = "race-" + std::to_string(i);
+            std::atomic<int> ready{0};
+            std::atomic<bool> go{false};
+            std::atomic<int> ok_count{0};
+            auto fn = [&](std::size_t shard) {
+                nf::InitiatorConfig ic{};
+                ic.name = name;
+                ic.sender_comp_id = "L" + std::to_string(shard) + "_" + std::to_string(i);
+                ic.target_comp_id = "R";
+                ic.endpoint = {"127.0.0.1", 1};
+                ready.fetch_add(1, std::memory_order_release);
+                while (!go.load(std::memory_order_acquire)) {}
+                if (sharded.add_initiator(std::move(ic), shard).ok()) {
+                    ok_count.fetch_add(1, std::memory_order_relaxed);
+                }
+            };
+            std::thread t0(fn, 0), t1(fn, 1);
+            while (ready.load(std::memory_order_acquire) < 2) {}
+            go.store(true, std::memory_order_release);
+            t0.join();
+            t1.join();
+            CHECK(ok_count.load() == 1);
+        }
+        sharded.request_stop();
+        owner.join();
+    }
+
+    // R8: remove_session during in-flight Queued callback must NOT leak SessionControl/Sender!
+    {
+        TempDir dir_srv, dir_cli;
+        std::atomic<bool> entered{false}, release{false}, completed{false};
+        nf::EngineConfig sc{}, cc{};
+        sc.storage.directory = dir_srv.path;
+        cc.storage.directory = dir_cli.path;
+        auto server = nf::Engine<nf::FlatSchema, nf::Queued>::create(sc).value();
+        auto client = nf::Engine<nf::FlatSchema, nf::Inline>::create(cc).value();
+        CHECK(server.on_message([](nf::SessionContext&, const nf::FlatMessageView&) {
+            return nf::Status::success();
+        }).ok());
+        CHECK(client.on_message([](nf::SessionContext&, const nf::FlatMessageView&) {
+            return nf::Status::success();
+        }).ok());
+        CHECK(server.on_session_active([&](nf::SessionContext&) {
+            entered.store(true, std::memory_order_release);
+            while (!release.load(std::memory_order_acquire))
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            completed.store(true, std::memory_order_release);
+            return nf::Status::success();
+        }).ok());
+        CHECK(server.add_listener({"L", {"127.0.0.1", 0}}).ok());
+        CHECK(server.add_acceptor({"S", "L", "SERVER", "CLIENT"}).ok());
+        std::thread st([&] { (void)server.run(); });
+        const std::uint16_t port = wait_listener_port(server, "L");
+        CHECK(port != 0);
+        CHECK(client.add_initiator({"C", "CLIENT", "SERVER", {"127.0.0.1", port}}).ok());
+        std::thread ct([&] { (void)client.run(); });
+        {
+            const auto d = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            while (!entered.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < d)
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        CHECK(entered.load());
+        CHECK(server.remove_session("S").ok());
+        release.store(true, std::memory_order_release);
+        {
+            const auto d = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            while (!completed.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < d)
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        CHECK(completed.load());
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        server.request_stop();
+        client.request_stop();
+        st.join();
+        ct.join();
+    }
+
+    if (g_failures == 0) std::cout << "[PASS] review regressions R1 (369), R6 (Queued hints/checksum), R7 (Sharded race), R8 (Queued remove leak)\n";
+}
+
 } // namespace
 
 int main() {
@@ -528,5 +753,6 @@ int main() {
     test_accept_filtering_and_rate_limiting();
     test_dynamic_session_lifecycle_engine();
     test_sharded_handshake_isolation_and_dynamic_sessions();
+    test_review_r1_r6_r7_r8_regressions();
     return g_failures == 0 ? 0 : 1;
 }

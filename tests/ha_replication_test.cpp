@@ -500,12 +500,130 @@ void test_live_fix_failover_and_symmetric_failback() {
     venue_thread.join();
 }
 
+// Test 4 (R3): Long-running bounded-capacity retention mirroring (total volume >> journal capacity).
+void test_bounded_retention_sync() {
+    TempDir tmp("ret");
+    const std::string key = ha::session_key(nf::FixVersion::fix44, "RET_P", "VENUE");
+    const auto p_path = tmp.path / "primary" / "session.nfxj";
+    const auto s_path = tmp.path / "standby" / "session.nfxj";
+    const std::string p_str = p_path.string();
+
+    nf::JournalConfig pcfg{};
+    pcfg.path = p_str;
+    pcfg.session_key = key;
+    pcfg.capacity_bytes = 8U * 8192U; // 64 KiB bounded total capacity
+    pcfg.segment_bytes = 8192U;
+    pcfg.max_records = 1024;
+    auto p_journal = nf::Journal::open(pcfg).value();
+
+    ha::PrimaryReplicationConfig prcfg{};
+    prcfg.journal_path = p_path;
+    prcfg.session_key = key;
+    prcfg.bind_host = "127.0.0.1";
+    prcfg.bind_port = 0;
+    auto primary = ha::JournalReplicationPrimary::start(prcfg).value();
+
+    ha::StandbyReplicationConfig srcfg{};
+    srcfg.journal_path = s_path;
+    srcfg.session_key = key;
+    srcfg.primary_endpoint = primary.bound_endpoint();
+    srcfg.capacity_bytes = pcfg.capacity_bytes;
+    srcfg.segment_bytes = pcfg.segment_bytes;
+    srcfg.max_records = pcfg.max_records;
+    auto standby = ha::JournalReplicationStandby::start(srcfg).value();
+
+    const std::string payload(1024, 'X');
+    for (std::uint64_t seq = 1; seq <= 120; ++seq) {
+        auto rec = p_journal.append(nf::RecordKind::outbound, seq, seq, 0, payload);
+        CHECK(rec.ok());
+        CHECK(primary.wait_replicated_record(rec.value().id, 3000).ok());
+        CHECK(p_journal.set_retention_floor(seq > 4 ? seq - 4 : 1, 0).ok());
+        if (p_journal.needs_maintenance()) CHECK(p_journal.poll_maintenance().ok());
+    }
+    CHECK(primary.wait_caught_up(3000).ok());
+    const auto ss = standby.status();
+    CHECK(ss.next_outbound_seq == 121);
+    CHECK(ss.lowest_retained_outbound_seq >= 110);
+
+    auto promo = standby.promote();
+    CHECK(promo.ok() && promo.value().next_outbound_seq == 121);
+    primary.stop();
+}
+
+// Test 5 (R4 + R5): wait_caught_up() fresh-scan barrier even with large poll_interval_ms +
+// promote() pre_promote_fence abort & success contract.
+void test_barrier_and_fence_contract() {
+    TempDir tmp("barrier");
+    const std::string key = ha::session_key(nf::FixVersion::fix44, "BAR_P", "VENUE");
+    const auto p_path = tmp.path / "primary" / "session.nfxj";
+    const auto s_path = tmp.path / "standby" / "session.nfxj";
+    const std::string p_str = p_path.string();
+
+    nf::JournalConfig pcfg{};
+    pcfg.path = p_str;
+    pcfg.session_key = key;
+    auto p_journal = nf::Journal::open(pcfg).value();
+    auto r1 = p_journal.append(nf::RecordKind::outbound, 1, 1, 0, make_dummy_frame("B", 1));
+    CHECK(r1.ok());
+
+    ha::PrimaryReplicationConfig prcfg{};
+    prcfg.journal_path = p_path;
+    prcfg.session_key = key;
+    prcfg.bind_host = "127.0.0.1";
+    prcfg.poll_interval_ms = 2000; // Deliberately slow idle poll interval!
+    auto primary = ha::JournalReplicationPrimary::start(prcfg).value();
+
+    ha::StandbyReplicationConfig srcfg{};
+    srcfg.journal_path = s_path;
+    srcfg.session_key = key;
+    srcfg.primary_endpoint = primary.bound_endpoint();
+    auto standby = ha::JournalReplicationStandby::start(srcfg).value();
+
+    CHECK(primary.wait_replicated_record(r1.value().id, 5000).ok());
+    CHECK(primary.wait_caught_up(5000).ok());
+
+    // Append r2 while background thread is asleep in its 2000ms poll!
+    auto r2 = p_journal.append(nf::RecordKind::outbound, 2, 2, 0, make_dummy_frame("B", 2));
+    CHECK(r2.ok());
+    // wait_caught_up(0) must NOT falsely succeed on stale pre-r2 head!
+    const auto zero_wait = primary.wait_caught_up(0);
+    CHECK(!zero_wait.ok() && zero_wait.code == nf::ErrorCode::write_stalled);
+
+    // wait_caught_up(3000) must wake immediately via eventfd (< 500ms, not 2000ms) and replicate r2!
+    const auto t0 = std::chrono::steady_clock::now();
+    CHECK(primary.wait_caught_up(3000).ok());
+    const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - t0).count();
+    CHECK(elapsed_ms < 1000);
+    CHECK(standby.status().next_outbound_seq == 3);
+
+    // R4: Failing pre_promote_fence must abort promotion WITHOUT stopping Standby!
+    const auto denied = standby.promote([]() -> nf::Status {
+        return nf::Status{nf::ErrorCode::access_denied};
+    });
+    CHECK(!denied.ok() && denied.status().code == nf::ErrorCode::access_denied);
+    CHECK(standby.status().running && !standby.status().promoted);
+
+    // Standby is still live and replicates r3 after aborted promotion!
+    auto r3 = p_journal.append(nf::RecordKind::outbound, 3, 3, 0, make_dummy_frame("B", 3));
+    CHECK(r3.ok());
+    CHECK(primary.wait_caught_up(3000).ok());
+    CHECK(standby.status().next_outbound_seq == 4);
+
+    // Passing fence succeeds and promotes cleanly.
+    auto promoted = standby.promote([]() -> nf::Status { return nf::Status::success(); });
+    CHECK(promoted.ok() && promoted.value().next_outbound_seq == 4);
+    primary.stop();
+}
+
 } // namespace
 
 int main() {
     test_async_rotation_epoch_and_reconnect();
     test_sync_ack_and_identity_validation();
     test_live_fix_failover_and_symmetric_failback();
+    test_bounded_retention_sync();
+    test_barrier_and_fence_contract();
 
     if (g_failures != 0) {
         std::cerr << "HA replication tests failed with " << g_failures << " failure(s)\n";

@@ -422,8 +422,8 @@ public:
             return Status{ErrorCode::invalid_config};
         }
         if (config.session_key.empty()) {
-            config.session_key = std::string{begin_string(config.version)} + "/" +
-                config.local_comp_id + "/" + config.remote_comp_id;
+            config.session_key = make_session_key(
+                config.version, config.local_comp_id, config.remote_comp_id);
         }
         if (config.session_key.size() > journal_max_session_key_bytes) {
             return Status{ErrorCode::invalid_config};
@@ -1209,13 +1209,16 @@ private:
                 }
                 if (tags.peer_ack != nullptr) {
                     std::uint64_t val{};
-                    if (!detail::direct_parse_u64(tags.peer_ack->value, val) || val < scanned_ack ||
+                    const bool is_poss_dup = tags.poss_dup != nullptr && tags.poss_dup->value == "Y";
+                    if (!detail::direct_parse_u64(tags.peer_ack->value, val) ||
+                        (!is_poss_dup && val < scanned_ack) ||
                         (rec.epoch == current_epoch && val > max_out)) {
                         recovery_status_ = Status{ErrorCode::corrupt_store, tag::last_msg_seq_num_processed};
                         break;
                     }
-                    scanned_ack = val;
-                    if (rec.epoch == current_epoch) current_epoch_ack = val;
+                    if (val > scanned_ack) scanned_ack = val;
+                    if (rec.epoch == current_epoch && val > current_epoch_ack)
+                        current_epoch_ack = val;
                 }
                 if (!journal_.has_delivery(rec.id)) {
                     recovery_ids_.push_back(rec.id);
@@ -2750,6 +2753,11 @@ private:
                     return Status::success();
                 return fail(Status{ErrorCode::protocol_error, tag::msg_type});
             }
+            if (ack_cand) {
+                const auto max_out = journal_.next_outbound_seq() == 0 ? 0 : journal_.next_outbound_seq() - 1;
+                if (*ack_cand < peer_ack_seq_ || *ack_cand > max_out)
+                    return fail(Status{ErrorCode::protocol_error, tag::last_msg_seq_num_processed});
+            }
             if (fv.bytes.size() > deferred_logon_buf_.size()) return fail(Status{ErrorCode::too_large});
             std::memcpy(deferred_logon_buf_.data(), fv.bytes.data(), fv.bytes.size());
             deferred_logon_size_ = fv.bytes.size();
@@ -2794,10 +2802,13 @@ private:
         if (!disp.status.ok()) return fail(disp.status);
         if (disp.inbound == detail::InboundDisposition::duplicate) return Status::success();
 
+        std::optional<std::uint64_t> effective_ack = ack_cand;
         if (ack_cand) {
             const auto max_out = journal_.next_outbound_seq() == 0 ? 0 : journal_.next_outbound_seq() - 1;
-            if (*ack_cand < peer_ack_seq_ || *ack_cand > max_out)
+            const bool allow_older_ack = deferred_logon || poss_dup;
+            if ((!allow_older_ack && *ack_cand < peer_ack_seq_) || *ack_cand > max_out)
                 return fail(Status{ErrorCode::protocol_error, tag::last_msg_seq_num_processed});
+            if (deferred_logon) effective_ack = std::max(peer_ack_seq_, *ack_cand);
         }
 
         if (disp.inbound == detail::InboundDisposition::gap) {
@@ -2808,7 +2819,7 @@ private:
 
         std::string_view stored_payload = fv.bytes;
         if (msg_type == msg_type::logon) {
-            const auto safe = encode_safe_inbound_logon(tags, sequence, poss_dup, orig_valid, ack_cand);
+            const auto safe = encode_safe_inbound_logon(tags, sequence, poss_dup, orig_valid, effective_ack);
             if (!safe.ok()) return fail(safe.status());
             stored_payload = {encode_buf_.data(), safe.value()};
         }
@@ -2825,7 +2836,7 @@ private:
             telemetry_slot_->inc_inbound(fv.bytes.size());
         }
         const RecordId inbound_id = appended.value().id;
-        if (ack_cand) peer_ack_seq_ = *ack_cand;
+        if (effective_ack && *effective_ack > peer_ack_seq_) peer_ack_seq_ = *effective_ack;
 
         // If a business message arrives during awaiting_logon (gap recovery before deferred Logon),
         // defer delivery to recovery_ids_ so handler sees it in order upon becoming active.

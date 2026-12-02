@@ -28,7 +28,9 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
+#include <sys/eventfd.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 namespace nimblefix::ha {
@@ -41,12 +43,17 @@ constexpr std::size_t kFrameHeaderBytes = 24;
 constexpr std::size_t kFrameCrcOffset = 12;
 constexpr std::uint32_t kMaxFrameBodyBytes = 16U * 1024U * 1024U;
 
+constexpr std::array<unsigned char, 8> kCheckpointMagic{'N', 'F', 'X', 'C', 'K', 'P', '2', 0};
+constexpr std::size_t kCheckpointFixedSize = 128;
+constexpr std::size_t kCheckpointCrcOffset = 12;
+
 enum class FrameType : std::uint16_t {
     hello = 1,
     hello_ack = 2,
     record = 3,
     ack = 4,
     heartbeat = 5,
+    retention = 6,
 };
 
 void put_u16(unsigned char* dst, std::uint16_t v) noexcept {
@@ -149,6 +156,88 @@ void configure_socket(int fd) noexcept {
     return true;
 }
 
+struct PrimaryRetentionWatermark {
+    std::uint64_t generation{};
+    std::uint32_t epoch{1};
+    std::uint64_t lowest_outbound_seq{1};
+    std::uint64_t completed_inbound_seq{0};
+    bool valid{false};
+};
+
+struct CheckpointStatCache {
+    ino_t ino{};
+    off_t size{};
+    std::int64_t mtime_sec{};
+    std::int64_t mtime_nsec{};
+    bool valid{false};
+};
+
+// Lock-free O_RDONLY reader for Primary's atomically-renamed `<journal_path>.ckp` file.
+// Uses stat() inode/mtime caching to avoid redundant file reads when unchanged.
+[[nodiscard]] bool poll_primary_checkpoint_retention(const std::string& ckp_path,
+                                                     CheckpointStatCache& cache,
+                                                     std::vector<unsigned char>& scratch,
+                                                     PrimaryRetentionWatermark& out) noexcept {
+    struct stat st{};
+    if (::stat(ckp_path.c_str(), &st) != 0 || st.st_size < static_cast<off_t>(kCheckpointFixedSize) ||
+        st.st_size > 16 * 1024 * 1024) {
+        return false;
+    }
+    if (cache.valid && cache.ino == st.st_ino && cache.size == st.st_size &&
+        cache.mtime_sec == static_cast<std::int64_t>(st.st_mtim.tv_sec) &&
+        cache.mtime_nsec == static_cast<std::int64_t>(st.st_mtim.tv_nsec)) {
+        return false;
+    }
+    const int fd = ::open(ckp_path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) return false;
+    struct stat fst{};
+    if (::fstat(fd, &fst) != 0 || fst.st_size < static_cast<off_t>(kCheckpointFixedSize) ||
+        fst.st_size > 16 * 1024 * 1024) {
+        ::close(fd);
+        return false;
+    }
+    try {
+        scratch.resize(static_cast<std::size_t>(fst.st_size));
+    } catch (...) {
+        ::close(fd);
+        return false;
+    }
+    std::size_t got = 0;
+    while (got < scratch.size()) {
+        const ssize_t n = ::read(fd, scratch.data() + got, scratch.size() - got);
+        if (n > 0) {
+            got += static_cast<std::size_t>(n);
+            continue;
+        }
+        if (n < 0 && errno == EINTR) continue;
+        ::close(fd);
+        return false;
+    }
+    ::close(fd);
+
+    if (std::memcmp(scratch.data(), kCheckpointMagic.data(), kCheckpointMagic.size()) != 0 ||
+        get_u32(scratch.data() + 8) != 2U) {
+        return false;
+    }
+    const std::uint32_t wire_crc = get_u32(scratch.data() + kCheckpointCrcOffset);
+    const std::uint32_t calc_crc =
+        store::crc32c_with_hole(scratch.data(), scratch.size(), kCheckpointCrcOffset, sizeof(std::uint32_t));
+    if (wire_crc != calc_crc) return false;
+
+    cache.ino = fst.st_ino;
+    cache.size = fst.st_size;
+    cache.mtime_sec = static_cast<std::int64_t>(fst.st_mtim.tv_sec);
+    cache.mtime_nsec = static_cast<std::int64_t>(fst.st_mtim.tv_nsec);
+    cache.valid = true;
+
+    out.generation = get_u64(scratch.data() + 16);
+    out.lowest_outbound_seq = get_u64(scratch.data() + 68);
+    out.epoch = get_u32(scratch.data() + 92);
+    out.completed_inbound_seq = get_u64(scratch.data() + 96);
+    out.valid = true;
+    return true;
+}
+
 struct DecodedFrame {
     FrameType type{};
     std::uint64_t stream_seq{};
@@ -163,11 +252,6 @@ public:
         read_pos_ = 0;
     }
 
-    // Attempts to read available bytes from `fd` and decode one complete verified frame.
-    // Returns:
-    //   Status::success()       -> frame populated
-    //   ErrorCode::need_more    -> need more bytes
-    //   ErrorCode::connection_closed / invalid_frame / io_error -> fatal for this connection
     [[nodiscard]] Status poll_frame(int fd, DecodedFrame& out) noexcept {
         try {
             if (try_pop_frame(out)) return Status::success();
@@ -356,22 +440,7 @@ std::string session_key(FixVersion version,
                         std::string_view local_comp_id,
                         std::string_view remote_comp_id,
                         std::string_view qualifier) {
-    std::string key{begin_string(version)};
-    key.push_back('|');
-    key.append(std::to_string(local_comp_id.size()));
-    key.push_back(':');
-    key.append(local_comp_id);
-    key.push_back('|');
-    key.append(std::to_string(remote_comp_id.size()));
-    key.push_back(':');
-    key.append(remote_comp_id);
-    if (!qualifier.empty()) {
-        key.push_back('|');
-        key.append(std::to_string(qualifier.size()));
-        key.push_back(':');
-        key.append(qualifier);
-    }
-    return key;
+    return make_session_key(version, local_comp_id, remote_comp_id, qualifier);
 }
 
 std::filesystem::path session_journal_path(const std::filesystem::path& storage_directory,
@@ -397,6 +466,7 @@ std::filesystem::path session_journal_path(const std::filesystem::path& storage_
 struct JournalReplicationPrimary::Impl {
     PrimaryReplicationConfig config{};
     int listen_fd{-1};
+    int wake_fd{-1};
     TcpEndpoint bound{};
     std::atomic<bool> stop_flag{false};
     std::thread worker{};
@@ -404,18 +474,32 @@ struct JournalReplicationPrimary::Impl {
     mutable std::mutex mu{};
     mutable std::condition_variable cv{};
     PrimaryReplicationStatus st{};
-    std::uint64_t drained_records{0};
-    bool tailer_at_head{false};
+    std::uint64_t barrier_requested{0};
+    std::uint64_t barrier_completed{0};
+    RecordId barrier_target_id{0};
 
     ~Impl() { stop(); }
 
+    void wake_worker() const noexcept {
+        if (wake_fd >= 0) {
+            const std::uint64_t one = 1;
+            const ssize_t r = ::write(wake_fd, &one, sizeof(one));
+            (void)r;
+        }
+    }
+
     void stop() noexcept {
         stop_flag.store(true, std::memory_order_release);
+        wake_worker();
         cv.notify_all();
         if (worker.joinable()) worker.join();
         if (listen_fd >= 0) {
             ::close(listen_fd);
             listen_fd = -1;
+        }
+        if (wake_fd >= 0) {
+            ::close(wake_fd);
+            wake_fd = -1;
         }
         std::lock_guard lock(mu);
         st.running = false;
@@ -432,6 +516,9 @@ struct JournalReplicationPrimary::Impl {
             std::uint64_t standby_hello_completed_in{0};
             std::uint64_t stream_seq{0};
             bool sent_initial_sync_hb{false};
+            std::uint32_t sent_ret_epoch{0};
+            std::uint64_t sent_ret_out{0};
+            std::uint64_t sent_ret_comp_in{0};
             std::optional<JournalTailer> tailer{};
             std::unordered_map<RecordId, std::uint64_t> inbound_id_to_seq{};
             FrameReader reader{};
@@ -444,6 +531,9 @@ struct JournalReplicationPrimary::Impl {
                 }
                 handshake_done = false;
                 sent_initial_sync_hb = false;
+                sent_ret_epoch = 0;
+                sent_ret_out = 0;
+                sent_ret_comp_in = 0;
                 tailer.reset();
                 inbound_id_to_seq.clear();
                 reader.reset();
@@ -452,10 +542,14 @@ struct JournalReplicationPrimary::Impl {
 
         std::vector<unsigned char> body;
         std::vector<unsigned char> frame;
+        std::vector<unsigned char> ckp_scratch;
+        CheckpointStatCache ckp_cache{};
+        PrimaryRetentionWatermark primary_ret{};
+
         const std::string journal_path_str = config.journal_path.string();
+        const std::string ckp_path_str = journal_path_str + ".ckp";
         std::string resolved_key = config.session_key;
 
-        // Helper to try opening a fresh O_RDONLY JournalTailer from beginning.
         auto open_tailer = [&](std::optional<JournalTailer>& out) -> bool {
             if (!std::filesystem::exists(journal_path_str)) return false;
             JournalTailerConfig tcfg{};
@@ -475,26 +569,75 @@ struct JournalReplicationPrimary::Impl {
             {
                 std::lock_guard lock(mu);
                 st.standby_connected = false;
-                tailer_at_head = false;
                 if (!reason.ok()) st.last_error = reason;
             }
             cv.notify_all();
         };
 
+        auto maybe_send_retention = [&]() -> bool {
+            if (client.fd < 0 || !client.handshake_done) return true;
+            (void)poll_primary_checkpoint_retention(ckp_path_str, ckp_cache, ckp_scratch, primary_ret);
+            if (!primary_ret.valid) return true;
+            const bool advanced =
+                primary_ret.epoch > client.sent_ret_epoch ||
+                (primary_ret.epoch == client.sent_ret_epoch &&
+                 (primary_ret.lowest_outbound_seq > client.sent_ret_out ||
+                  primary_ret.completed_inbound_seq > client.sent_ret_comp_in));
+            if (!advanced) return true;
+            body.resize(24);
+            put_u32(body.data(), primary_ret.epoch);
+            put_u32(body.data() + 4, 0);
+            put_u64(body.data() + 8, primary_ret.lowest_outbound_seq);
+            put_u64(body.data() + 16, primary_ret.completed_inbound_seq);
+            encode_frame(FrameType::retention, client.stream_seq, body, frame);
+            if (!send_all_nonblocking(client.fd, frame.data(), frame.size(), stop_flag)) {
+                disconnect_client(Status{ErrorCode::connection_closed});
+                return false;
+            }
+            client.sent_ret_epoch = primary_ret.epoch;
+            client.sent_ret_out = primary_ret.lowest_outbound_seq;
+            client.sent_ret_comp_in = primary_ret.completed_inbound_seq;
+            client.last_tx = std::chrono::steady_clock::now();
+            return true;
+        };
+
         while (!stop_flag.load(std::memory_order_acquire)) {
-            std::array<struct pollfd, 2> pfds{};
+            std::array<struct pollfd, 3> pfds{};
             nfds_t nfds = 0;
             pfds[nfds++] = pollfd{listen_fd, POLLIN, 0};
+            pfds[nfds++] = pollfd{wake_fd, POLLIN, 0};
             if (client.fd >= 0) {
                 pfds[nfds++] = pollfd{client.fd, POLLIN, 0};
             }
 
+            std::uint64_t pending_req = 0;
+            {
+                std::lock_guard lock(mu);
+                if (barrier_completed < barrier_requested) pending_req = barrier_requested;
+            }
+
             const int wait_ms =
-                client.fd >= 0 && client.handshake_done
-                    ? static_cast<int>(std::max<std::uint32_t>(1U, config.poll_interval_ms))
-                    : 15;
+                pending_req != 0
+                    ? 0
+                    : (client.fd >= 0 && client.handshake_done
+                           ? static_cast<int>(std::max<std::uint32_t>(1U, config.poll_interval_ms))
+                           : 15);
             const int pr = ::poll(pfds.data(), nfds, wait_ms);
             if (pr < 0 && errno != EINTR) break;
+
+            // Drain wake_fd if signaled.
+            if (pr > 0 && (pfds[1].revents & POLLIN)) {
+                std::uint64_t sink = 0;
+                while (::read(wake_fd, &sink, sizeof(sink)) > 0) {}
+            }
+
+            // Capture latest barrier request AFTER draining wake_fd so any record committed
+            // prior to wait_caught_up() is guaranteed to be seen in the scan below.
+            std::uint64_t active_barrier_req = 0;
+            {
+                std::lock_guard lock(mu);
+                if (barrier_completed < barrier_requested) active_barrier_req = barrier_requested;
+            }
 
             // 1. Accept incoming Standby connection (replaces any previous stale Standby).
             if (pr > 0 && (pfds[0].revents & POLLIN)) {
@@ -554,7 +697,6 @@ struct JournalReplicationPrimary::Impl {
                         client.standby_hello_next_out = s_next_out;
                         client.standby_hello_completed_in = s_comp_in;
 
-                        // Send HelloAck.
                         body.resize(28 + resolved_key.size());
                         put_u32(body.data(), 0);
                         put_u32(body.data() + 4, st.primary_epoch);
@@ -604,13 +746,20 @@ struct JournalReplicationPrimary::Impl {
                 }
             }
 
-            // 3. Stream incremental .nfxj records from Primary's lock-free JournalTailer to Standby.
+            // 3. Push any Primary retention watermark advancement BEFORE streaming new records
+            //    so Standby reclaims sealed segments in lockstep with Primary.
+            if (client.fd >= 0 && client.handshake_done) {
+                if (!maybe_send_retention()) continue;
+            }
+
+            // 4. Stream incremental .nfxj records from Primary's lock-free JournalTailer to Standby.
             if (client.fd >= 0 && client.handshake_done) {
                 if (!client.tailer.has_value()) {
                     (void)open_tailer(client.tailer);
                 }
                 if (client.tailer.has_value()) {
                     bool saw_head = false;
+                    bool sent_any_in_pass = false;
                     for (int batch = 0; batch < 1024; ++batch) {
                         JournalRecord rec{};
                         const Status ts = client.tailer->next(rec);
@@ -624,7 +773,9 @@ struct JournalReplicationPrimary::Impl {
                             break;
                         }
 
-                        // Always maintain Primary's inbound RecordId -> FIX seq map even for skipped records.
+                        // Refresh Primary retention floor before streaming each record when updated.
+                        if (!maybe_send_retention()) break;
+
                         std::uint64_t dep_seq = 0;
                         if (rec.kind == RecordKind::inbound) {
                             client.inbound_id_to_seq[rec.id] = rec.seq;
@@ -647,11 +798,8 @@ struct JournalReplicationPrimary::Impl {
                             if (rec.id > st.latest_source_record_id) {
                                 st.latest_source_record_id = rec.id;
                             }
-                            ++drained_records;
-                            tailer_at_head = false;
                         }
 
-                        // Skip records Standby already has from its Hello cursor.
                         bool skip = false;
                         if (rec.epoch < client.standby_hello_epoch) {
                             skip = true;
@@ -687,6 +835,7 @@ struct JournalReplicationPrimary::Impl {
                             disconnect_client(Status{ErrorCode::connection_closed});
                             break;
                         }
+                        sent_any_in_pass = true;
                         client.last_tx = std::chrono::steady_clock::now();
                         {
                             std::lock_guard lock(mu);
@@ -698,12 +847,16 @@ struct JournalReplicationPrimary::Impl {
                         RecordId head_id = 0;
                         {
                             std::lock_guard lock(mu);
-                            tailer_at_head = true;
                             head_id = st.latest_source_record_id;
+                            if (active_barrier_req > barrier_completed) {
+                                barrier_target_id = head_id;
+                                barrier_completed = active_barrier_req;
+                            }
                         }
                         const auto now = std::chrono::steady_clock::now();
                         const bool due_hb =
                             !client.sent_initial_sync_hb ||
+                            (active_barrier_req != 0 && !sent_any_in_pass) ||
                             (now - client.last_tx >= std::chrono::milliseconds(
                                                          std::max<std::uint32_t>(50U, config.heartbeat_interval_ms)));
                         if (due_hb) {
@@ -740,6 +893,8 @@ Result<JournalReplicationPrimary> JournalReplicationPrimary::start(
         if (config.journal_path.empty()) return Status{ErrorCode::invalid_config};
         auto impl = std::make_unique<Impl>();
         impl->config = std::move(config);
+        impl->wake_fd = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+        if (impl->wake_fd < 0) return Status{ErrorCode::io_error};
         const Status bound_st = bind_listen_socket(
             impl->config.bind_host, impl->config.bind_port, impl->listen_fd, impl->bound);
         if (!bound_st.ok()) return bound_st;
@@ -775,6 +930,10 @@ Status JournalReplicationPrimary::wait_replicated_outbound(std::uint32_t epoch,
                                                            std::uint32_t timeout_ms) const noexcept {
     if (!impl_) return Status{ErrorCode::invalid_config};
     std::unique_lock lock(impl_->mu);
+    if (cursor_at_least(impl_->st.acked_epoch, impl_->st.acked_outbound_seq, epoch, outbound_seq)) {
+        return Status::success();
+    }
+    impl_->wake_worker();
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
     const bool ok = impl_->cv.wait_until(lock, deadline, [&] {
         if (impl_->stop_flag.load(std::memory_order_acquire)) return true;
@@ -792,6 +951,10 @@ Status JournalReplicationPrimary::wait_replicated_inbound(std::uint32_t epoch,
                                                           std::uint32_t timeout_ms) const noexcept {
     if (!impl_) return Status{ErrorCode::invalid_config};
     std::unique_lock lock(impl_->mu);
+    if (cursor_at_least(impl_->st.acked_epoch, impl_->st.acked_inbound_seq, epoch, inbound_seq)) {
+        return Status::success();
+    }
+    impl_->wake_worker();
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
     const bool ok = impl_->cv.wait_until(lock, deadline, [&] {
         if (impl_->stop_flag.load(std::memory_order_acquire)) return true;
@@ -808,6 +971,8 @@ Status JournalReplicationPrimary::wait_replicated_record(RecordId source_id,
                                                          std::uint32_t timeout_ms) const noexcept {
     if (!impl_) return Status{ErrorCode::invalid_config};
     std::unique_lock lock(impl_->mu);
+    if (impl_->st.acked_source_record_id >= source_id) return Status::success();
+    impl_->wake_worker();
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
     const bool ok = impl_->cv.wait_until(lock, deadline, [&] {
         if (impl_->stop_flag.load(std::memory_order_acquire)) return true;
@@ -821,14 +986,21 @@ Status JournalReplicationPrimary::wait_replicated_record(RecordId source_id,
 Status JournalReplicationPrimary::wait_caught_up(std::uint32_t timeout_ms) const noexcept {
     if (!impl_) return Status{ErrorCode::invalid_config};
     std::unique_lock lock(impl_->mu);
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
-    const bool ok = impl_->cv.wait_until(lock, deadline, [&] {
+    if (impl_->stop_flag.load(std::memory_order_acquire)) return Status{ErrorCode::engine_stopped};
+    const std::uint64_t target_barrier = ++impl_->barrier_requested;
+    impl_->wake_worker();
+
+    const auto predicate = [&] {
         if (impl_->stop_flag.load(std::memory_order_acquire)) return true;
-        return impl_->st.standby_connected && impl_->tailer_at_head &&
-               impl_->st.acked_source_record_id >= impl_->st.latest_source_record_id;
-    });
-    if (impl_->st.standby_connected && impl_->tailer_at_head &&
-        impl_->st.acked_source_record_id >= impl_->st.latest_source_record_id) {
+        return impl_->st.standby_connected &&
+               impl_->barrier_completed >= target_barrier &&
+               impl_->st.acked_source_record_id >= impl_->barrier_target_id;
+    };
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    const bool ok = impl_->cv.wait_until(lock, deadline, predicate);
+    if (impl_->st.standby_connected &&
+        impl_->barrier_completed >= target_barrier &&
+        impl_->st.acked_source_record_id >= impl_->barrier_target_id) {
         return Status::success();
     }
     if (impl_->stop_flag.load(std::memory_order_acquire)) return Status{ErrorCode::engine_stopped};
@@ -867,6 +1039,7 @@ struct JournalReplicationStandby::Impl {
         st.next_inbound_seq = journal->next_inbound_seq();
         st.next_outbound_seq = journal->next_outbound_seq();
         st.completed_inbound_seq = journal->completed_inbound_seq();
+        st.lowest_retained_outbound_seq = journal->lowest_retained_outbound_seq();
     }
 
     void publish_safe_checkpoint() noexcept {
@@ -877,6 +1050,67 @@ struct JournalReplicationStandby::Impl {
             std::max(cp.replay_cursor, journal->lowest_retained_outbound_seq());
         (void)journal->publish_checkpoint(delivery_cursor, replay_cursor);
         (void)journal->flush_maintenance();
+    }
+
+    void prune_inbound_map_below_retained() noexcept {
+        if (!journal.has_value()) return;
+        const RecordId floor_id = journal->lowest_retained_record_id();
+        for (auto it = inbound_by_epoch_seq.begin(); it != inbound_by_epoch_seq.end();) {
+            if (it->second < floor_id) {
+                it = inbound_by_epoch_seq.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+
+    void apply_retention_floor_safe(std::uint32_t target_epoch,
+                                    std::uint64_t requested_lowest_out,
+                                    std::uint64_t requested_completed_in) noexcept {
+        if (!journal.has_value()) return;
+        const auto cp = journal->checkpoint();
+        if (target_epoch != cp.epoch) return;
+
+        const std::uint64_t min_out =
+            std::max(journal->lowest_retained_outbound_seq(), cp.replay_cursor);
+        const std::uint64_t max_out = journal->next_outbound_seq();
+        const std::uint64_t floor_out = std::clamp(requested_lowest_out, min_out, max_out);
+
+        // Compute highest contiguous delivered local inbound RecordId <= requested_completed_in.
+        RecordId floor_delivery = cp.delivery_cursor;
+        const RecordId local_completed_id = journal->completed_inbound_record_id();
+        if (requested_completed_in >= journal->completed_inbound_seq()) {
+            if (local_completed_id > floor_delivery) floor_delivery = local_completed_id;
+        } else if (requested_completed_in > 0) {
+            for (const auto& rec : journal->records()) {
+                if (rec.epoch != cp.epoch || rec.kind != RecordKind::inbound) continue;
+                if (!rec.delivered) break;
+                const std::uint64_t end_seq = rec.next_seq > rec.seq ? rec.next_seq - 1 : rec.seq;
+                if (end_seq > requested_completed_in) break;
+                if (rec.id > floor_delivery) floor_delivery = rec.id;
+            }
+        }
+
+        if (floor_out > journal->lowest_retained_outbound_seq() ||
+            floor_delivery > cp.delivery_cursor) {
+            const auto rs = journal->set_retention_floor(floor_out, floor_delivery);
+            if (rs.ok()) {
+                prune_inbound_map_below_retained();
+                if (journal->needs_maintenance()) (void)journal->poll_maintenance();
+                std::lock_guard lock(mu);
+                sync_status_from_journal_locked();
+            }
+        }
+    }
+
+    void maybe_apply_local_retention_cap() noexcept {
+        if (!journal.has_value() || config.retain_outbound_messages == 0) return;
+        const auto cp = journal->checkpoint();
+        const std::uint64_t latest =
+            journal->next_outbound_seq() > 1 ? journal->next_outbound_seq() - 1 : 0;
+        if (latest < config.retain_outbound_messages) return;
+        const std::uint64_t cap_floor = latest - config.retain_outbound_messages + 1;
+        apply_retention_floor_safe(cp.epoch, cap_floor, journal->completed_inbound_seq());
     }
 
     void stop() noexcept {
@@ -936,7 +1170,6 @@ struct JournalReplicationStandby::Impl {
         const auto cp = journal->checkpoint();
         const std::uint32_t local_epoch = cp.epoch;
 
-        // Idempotent duplicate suppression (supports reconnects and B -> A failback catch-up).
         if (rec_epoch < local_epoch) {
             std::lock_guard lock(mu);
             ++st.skipped_duplicates;
@@ -1006,6 +1239,7 @@ struct JournalReplicationStandby::Impl {
 
         if (!apply_st.ok()) return apply_st;
 
+        maybe_apply_local_retention_cap();
         if (journal->needs_maintenance()) {
             (void)journal->poll_maintenance();
         }
@@ -1041,7 +1275,6 @@ struct JournalReplicationStandby::Impl {
             }
 
             reader.reset();
-            // Send Hello with Standby's exact committed cursor.
             const auto cp = journal->checkpoint();
             body.resize(36 + config.session_key.size());
             put_u32(body.data(), cp.epoch);
@@ -1101,6 +1334,11 @@ struct JournalReplicationStandby::Impl {
                             st.connected = true;
                             st.last_error = Status::success();
                         }
+                    } else if (incoming.type == FrameType::retention && incoming.body.size() >= 24) {
+                        const std::uint32_t ret_epoch = get_u32(incoming.body.data());
+                        const std::uint64_t ret_out = get_u64(incoming.body.data() + 8);
+                        const std::uint64_t ret_comp_in = get_u64(incoming.body.data() + 16);
+                        apply_retention_floor_safe(ret_epoch, ret_out, ret_comp_in);
                     } else if (incoming.type == FrameType::record) {
                         RecordId src_id = 0;
                         const Status ast = apply_record(incoming.body, src_id);
@@ -1198,12 +1436,24 @@ Result<JournalReplicationStandby> JournalReplicationStandby::start(
     }
 }
 
-Result<StandbyPromotionResult> JournalReplicationStandby::promote() noexcept {
+Result<StandbyPromotionResult> JournalReplicationStandby::promote(
+    std::function<Status()> pre_promote_fence) noexcept {
     if (!impl_) return Status{ErrorCode::invalid_config};
     {
         std::lock_guard lock(impl_->mu);
         if (impl_->st.promoted) return Status{ErrorCode::invalid_config};
     }
+    // Verify external Primary fencing BEFORE stopping Standby or releasing local LOCK_EX.
+    if (pre_promote_fence) {
+        Status fence_st = Status::success();
+        try {
+            fence_st = pre_promote_fence();
+        } catch (...) {
+            fence_st = Status{ErrorCode::callback_failed};
+        }
+        if (!fence_st.ok()) return fence_st;
+    }
+
     impl_->stop_flag.store(true, std::memory_order_release);
     if (impl_->worker.joinable()) impl_->worker.join();
     if (!impl_->journal.has_value()) return Status{ErrorCode::invalid_config};
@@ -1224,7 +1474,7 @@ Result<StandbyPromotionResult> JournalReplicationStandby::promote() noexcept {
         impl_->st.promoted = true;
         impl_->sync_status_from_journal_locked();
     }
-    // Release Journal LOCK_EX so the promoted Engine / DirectInitiator can open it immediately.
+    // Release Standby's local Journal LOCK_EX so the promoted Engine / DirectInitiator can open it.
     impl_->journal.reset();
     return result;
 }
