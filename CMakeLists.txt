@@ -154,6 +154,8 @@ if(NIMBLEFIX_BUILD_CLI)
     add_executable(nimblefix-cli
         tools/nimblefix/main.cpp
         tools/nimblefix/config.cpp
+        tools/nimblefix/query.cpp
+        tools/nimblefix/control_socket.cpp
         tools/nimblefix/builtin_fix42.cpp
         tools/nimblefix/builtin_fix43.cpp
         tools/nimblefix/builtin_fix44.cpp
@@ -198,12 +200,14 @@ if(NIMBLEFIX_BUILD_EXAMPLES)
             target_link_libraries(${role}-example PRIVATE fix44)
         endif()
     endforeach()
+    add_executable(router-dropcopy-example examples/router_dropcopy.cpp)
+    target_link_libraries(router-dropcopy-example PRIVATE nimblefix)
     if(NIMBLEFIX_BUILD_SAMPLE_SCHEMA)
         add_executable(direct-initiator-example examples/direct_initiator.cpp)
         target_link_libraries(direct-initiator-example PRIVATE nimblefix_core fix44_sample)
         install(TARGETS direct-initiator-example RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
     endif()
-    install(TARGETS codec-demo hello-fix initiator-example acceptor-example
+    install(TARGETS codec-demo hello-fix initiator-example acceptor-example router-dropcopy-example
         RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
 endif()
 
@@ -328,6 +332,8 @@ if(NIMBLEFIX_BUILD_TESTS)
         add_test(NAME codec-demo COMMAND codec-demo --self-test)
         add_test(NAME hello-fix COMMAND hello-fix --self-test --restart)
         set_tests_properties(hello-fix PROPERTIES TIMEOUT 30)
+        add_test(NAME router-dropcopy COMMAND router-dropcopy-example --self-test)
+        set_tests_properties(router-dropcopy PROPERTIES TIMEOUT 30)
         if(NIMBLEFIX_BUILD_SAMPLE_SCHEMA)
             add_test(NAME hello-fix-typed COMMAND hello-fix --self-test --typed --restart)
             set_tests_properties(hello-fix-typed PROPERTIES TIMEOUT 30)

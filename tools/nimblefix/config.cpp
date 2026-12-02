@@ -612,7 +612,7 @@ class Loader {
                   "sender_receipt_capacity", "max_producer_lanes_per_session", "diagnostic_capacity", "queued",
                   "io_backend", "tcpdirect", "idle_strategy", "idle_spin_iterations", "idle_yield_iterations",
                   "cpu_core", "shards", "cpu_cores", "isolate_handshakes", "handshake_cpu_core",
-                  "telemetry_path", "telemetry_stage_probes"});
+                  "control_socket", "telemetry_path", "telemetry_stage_probes"});
             const auto dispatch = string(*engine, "dispatch", "engine", "inline");
             if (dispatch == "queued")
                 document.dispatch = ConfigDispatch::queued_callbacks;
@@ -716,6 +716,8 @@ class Loader {
                 else
                     document.handshake_cpu_core = static_cast<int>(*val);
             }
+            if (engine->contains("control_socket"))
+                document.control_socket = path(string(*engine, "control_socket", "engine"));
             if (engine->contains("telemetry_path"))
                 document.engine.telemetry_path = path(string(*engine, "telemetry_path", "engine"));
             document.engine.telemetry_stage_probes =

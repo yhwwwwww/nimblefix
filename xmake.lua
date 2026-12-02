@@ -202,6 +202,7 @@ if has_config("cli") then
         set_basename("nimblefix")
         set_rundir("$(projectdir)")
         add_files("tools/nimblefix/main.cpp", "tools/nimblefix/config.cpp",
+                  "tools/nimblefix/query.cpp", "tools/nimblefix/control_socket.cpp",
                   "tools/nimblefix/builtin_fix42.cpp", "tools/nimblefix/builtin_fix43.cpp",
                   "tools/nimblefix/builtin_fix44.cpp", "tools/nimblefix/builtin_fix50sp2.cpp")
         add_includedirs("tools/nimblefix", "third_party/tomlplusplus")
@@ -256,6 +257,12 @@ target_end()
 target("codec-demo")
     set_kind("binary")
     add_files("examples/codec.cpp")
+    add_deps("nimblefix")
+target_end()
+
+target("router-dropcopy-example")
+    set_kind("binary")
+    add_files("examples/router_dropcopy.cpp")
     add_deps("nimblefix")
 target_end()
 
@@ -664,6 +671,7 @@ task("check")
         os.vrunv(project.target("compile_fail-test"):targetfile(), {"--generator", gen, "--cxx", cxx, "--root", root})
         os.vrunv(os.programfile(), {"run", "codec-demo", "--self-test"})
         os.vrunv(os.programfile(), {"run", "hello-fix", "--self-test", "--restart"})
+        os.vrunv(os.programfile(), {"run", "router-dropcopy-example", "--self-test"})
         if config.get("standard_schemas") then
             os.vrunv(os.programfile(), {"run", "hello-fix", "--self-test", "--typed", "--restart"})
         end

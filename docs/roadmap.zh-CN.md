@@ -74,10 +74,12 @@
 - **双确认模式**：默认基于跨进程无锁 `JournalTailer` 异步复制 `.nfxj` 增量记录流（含出站帧、入站已处理位点与 Epoch 审计），对主节点热路径零延迟影响；可选同步复制确认钩子以换取主备零消息丢失。
 - **对称角色翻转与无损回切（Role Swap & Failback）**：备节点升主接管交易后成为新 Primary；原主节点修复后以 Standby（Sink）身份启动并**反向追平增量 `.nfxj` 日志**（而非依赖仅含业务回报的 DropCopy），确保后续计划内回切时双向序列号与 `ResendRequest` 重传历史严格连续。
 
-### 5.2 [Planned] 人类可读日志检索 CLI、在线控制通道与网关样板
-- **日志检索与字典解码**：扩展 `nimblefix` CLI 支持按字段名/Tag 条件检索 `.nfxj` 历史记录、结合字典将枚举值翻译为人类可读名称，以及在线会话实时 `tail`。
-- **本地运维控制通道（`nimblefix ctl`）**：通过可选本地 Unix Domain Socket 对运行中进程下发会话登出、重连、挂起、调序与热加载指令。
-- **独立路由与抄送参考应用**：基于 `ShardedEngine`、`FlatMessageView` 与 `JournalTailer` 构建独立的 Tag 规则路由与 DropCopy 示例网关，置于核心库之外。
+### 5.2 [Done] 人类可读日志检索 CLI、在线控制通道与网关样板
+- **落地实现**：
+  - **人类可读日志检索与实时追尾（`nimblefix query` / `nimblefix tail`）**：基于无锁 `JournalTailer` 与 `SchemaDescriptor` 实现 `tools/nimblefix/query.{hpp,cpp}`，支持组合 `--where` 布尔表达式（`&&`/`AND`、`||`/`OR`、`!`/`NOT`、括号、`has()`、`=`、`!=`、`~=`、`<`/`<=`/`>`/`>=` 精确 `Decimal` 比较与字典枚举名匹配如 `Side=BUY`）、消息/字段/枚举可读解码（如 `NewOrderSingle(D)`、`Side(54)=1(BUY)`）、NDJSON（`--json`）输出及实时 `--follow` / `tail` 追尾。
+  - **本地运维控制通道（`nimblefix run --control-socket` + `nimblefix ctl`）**：新增 `tools/nimblefix/control_socket.{hpp,cpp}`（`0600` 权限 Unix Domain Socket，支持命令行 `--control-socket` 或 TOML `[engine] control_socket`），支持在线下发 `status`/`sessions`、`activate`、`deactivate`、`logout`、`reconnect`、`reset-seq`、`adjust-seq`、`remove-session`、TOML 配置热重载 `reload`（自动对比差异并在线调用 `add_initiator`/`add_acceptor`/`remove_session` 而不重启 Reactor）以及优雅 `stop`。
+  - **独立路由与抄送参考应用**：在核心库之外新增 `examples/router_dropcopy.cpp`（`router-dropcopy-example --self-test`），基于 `ShardedEngine<FlatSchema, Inline>`（开启 `isolate_handshakes = true`）演示 `ExDestination`/`Symbol` Tag 规则路由、`ClOrdID` 反向回报路由，以及通过只读 `JournalTailer`（`O_RDONLY`）自动发现并实时抄送成交回报的零热路径开销 DropCopy 旁路进程。
+- **实测结果**：扩展后的 `cli` 测试（覆盖 `query`、`tail` 以及在线 `run --control-socket` + `ctl` `status`/`deactivate`/`activate`/`reload` 新会话实时 Logon/`remove-session`/`stop`）与 `router-dropcopy` 端到端测试在 ASan+UBSan 下全部通过。
 
 ---
 

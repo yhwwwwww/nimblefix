@@ -1,5 +1,7 @@
 #include "builtin_schemas.hpp"
 #include "config.hpp"
+#include "control_socket.hpp"
+#include "query.hpp"
 #include <nimblefix/journal.hpp>
 #include <nimblefix/replay.hpp>
 #include <nimblefix/sharded_engine.hpp>
@@ -87,6 +89,15 @@ struct Arguments {
     std::uint32_t replay_epoch{0};
     std::string replay_endpoint;
     std::string schema_name{"none"};
+    std::filesystem::path control_socket;
+    std::string ctl_session;
+    std::string ctl_reason;
+    std::uint64_t ctl_next_in{};
+    std::uint64_t ctl_next_out{};
+    std::vector<std::string> where_expressions;
+    std::uint64_t query_limit{};
+    std::uint32_t poll_ms{10};
+    bool follow{};
     bool skip_admin{};
     bool json{};
     bool prometheus{};
@@ -101,7 +112,13 @@ void help() {
                  "Usage: nimblefix COMMAND [OPTIONS]\n"
                  "  init --directory PATH [--force]\n"
                  "  validate --config PATH [--json]\n"
-                 "  run --config PATH [--duration-ms N] [--json]\n"
+                 "  run --config PATH [--control-socket PATH] [--duration-ms N] [--json]\n"
+                 "  ctl --socket PATH status|activate|deactivate|logout|reconnect|reset-seq|adjust-seq|remove-session|reload|stop\n"
+                 "      [--session NAME] [--reason TEXT] [--next-in N --next-out M] [--config PATH] [--json]\n"
+                 "  query|tail --path PATH [--session-key KEY] [--direction inbound|outbound|both]\n"
+                 "             [--seq-from N] [--seq-to M] [--epoch N] [--skip-admin] [--where EXPR]\n"
+                 "             [--limit N] [--follow] [--poll-ms N] [--duration-ms N]\n"
+                 "             [--schema fix42|fix43|fix44|fix50sp2|none] [--xml PATH] [--json]\n"
                  "  schema check|summary --xml PATH [--xml PATH] [--json]\n"
                  "  schema generate --xml PATH --namespace NAME --output HEADER [--generator PATH]\n"
                  "  inspect frame --path PATH [--json]\n"
@@ -148,12 +165,18 @@ bool parse(int argc, char **argv, Arguments &args) {
             args.skip_admin = true;
             continue;
         }
+        if (value == "--follow") {
+            args.follow = true;
+            continue;
+        }
         if (!value.starts_with('-') && args.command.empty()) {
             args.command = value;
+            if (args.command == "tail") args.follow = true;
+            if (args.command == "query" || args.command == "tail") args.replay_direction = "both";
             continue;
         }
         if (!value.starts_with('-') && args.operation.empty() &&
-            (args.command == "schema" || args.command == "inspect")) {
+            (args.command == "schema" || args.command == "inspect" || args.command == "ctl")) {
             args.operation = value;
             continue;
         }
@@ -221,6 +244,41 @@ bool parse(int argc, char **argv, Arguments &args) {
             args.replay_endpoint = next;
         else if (value == "--schema")
             args.schema_name = next;
+        else if (value == "--control-socket" || value == "--socket")
+            args.control_socket = next;
+        else if (value == "--session")
+            args.ctl_session = next;
+        else if (value == "--reason")
+            args.ctl_reason = next;
+        else if (value == "--where")
+            args.where_expressions.emplace_back(next);
+        else if (value == "--limit") {
+            std::uint64_t number{};
+            const auto result = std::from_chars(next.data(), next.data() + next.size(), number);
+            if (result.ec != std::errc{} || result.ptr != next.data() + next.size()) return false;
+            args.query_limit = number;
+        }
+        else if (value == "--poll-ms") {
+            std::uint32_t number{};
+            const auto result = std::from_chars(next.data(), next.data() + next.size(), number);
+            if (result.ec != std::errc{} || result.ptr != next.data() + next.size() || number == 0 || number > 60'000)
+                return false;
+            args.poll_ms = number;
+        }
+        else if (value == "--next-in") {
+            std::uint64_t number{};
+            const auto result = std::from_chars(next.data(), next.data() + next.size(), number);
+            if (result.ec != std::errc{} || result.ptr != next.data() + next.size() || number == 0)
+                return false;
+            args.ctl_next_in = number;
+        }
+        else if (value == "--next-out") {
+            std::uint64_t number{};
+            const auto result = std::from_chars(next.data(), next.data() + next.size(), number);
+            if (result.ec != std::errc{} || result.ptr != next.data() + next.size() || number == 0)
+                return false;
+            args.ctl_next_out = number;
+        }
         else if (value == "--case") args.bench_case = next;
         else if (value == "--samples") {
             std::uint32_t number{};
@@ -247,10 +305,16 @@ bool parse(int argc, char **argv, Arguments &args) {
         return true;
     std::set<std::string_view> allowed{"--json"};
     if (args.command == "init") allowed.insert({"--directory", "--force"});
-    else if (args.command == "run") allowed.insert({"--config", "--duration-ms"});
+    else if (args.command == "run") allowed.insert({"--config", "--control-socket", "--duration-ms"});
     else if (args.command == "validate" || args.command == "doctor") allowed.insert("--config");
     else if (args.command == "inspect") allowed.insert({"--path", "--session-key"});
     else if (args.command == "telemetry") allowed.insert({"--path", "--prometheus"});
+    else if (args.command == "query" || args.command == "tail") allowed.insert({
+        "--path", "--session-key", "--direction", "--seq-from", "--seq-to", "--epoch",
+        "--skip-admin", "--where", "--limit", "--follow", "--poll-ms", "--duration-ms",
+        "--schema", "--xml"});
+    else if (args.command == "ctl") allowed.insert({
+        "--socket", "--control-socket", "--session", "--reason", "--next-in", "--next-out", "--config"});
     else if (args.command == "replay") allowed.insert({
         "--path", "--session-key", "--direction", "--timing", "--speed",
         "--seq-from", "--seq-to", "--epoch", "--skip-admin", "--schema", "--xml", "--endpoint"});
@@ -274,6 +338,24 @@ bool parse(int argc, char **argv, Arguments &args) {
                (args.operation == "frame" || (args.operation == "journal" && !args.session_key.empty()));
     if (args.command == "telemetry")
         return !args.path.empty();
+    if (args.command == "query" || args.command == "tail") {
+        const bool dir_ok = args.replay_direction == "inbound" ||
+                            args.replay_direction == "outbound" ||
+                            args.replay_direction == "both";
+        return !args.path.empty() && dir_ok;
+    }
+    if (args.command == "ctl") {
+        if (args.control_socket.empty() || args.operation.empty()) return false;
+        if (args.operation == "status" || args.operation == "sessions" ||
+            args.operation == "stop" || args.operation == "reload") return true;
+        if (args.operation == "activate" || args.operation == "deactivate" ||
+            args.operation == "logout" || args.operation == "reconnect" ||
+            args.operation == "reset-seq" || args.operation == "remove-session")
+            return !args.ctl_session.empty();
+        if (args.operation == "adjust-seq")
+            return !args.ctl_session.empty() && args.ctl_next_in != 0 && args.ctl_next_out != 0;
+        return false;
+    }
     if (args.command == "replay") {
         const bool dir_ok = args.replay_direction == "inbound" ||
                             args.replay_direction == "outbound" ||
@@ -808,6 +890,120 @@ int replay_journal(const Arguments &args) {
     return 0;
 }
 
+int query_journal(const Arguments &args) {
+    nf::cli::QueryOptions opts{};
+    opts.path = std::filesystem::absolute(args.path);
+    opts.session_key = args.session_key;
+    opts.direction = args.replay_direction;
+    opts.seq_from = args.replay_seq_from;
+    opts.seq_to = args.replay_seq_to;
+    opts.epoch = args.replay_epoch;
+    opts.skip_admin = args.skip_admin;
+    opts.where_expressions = args.where_expressions;
+    opts.limit = args.query_limit;
+    opts.follow = args.follow;
+    opts.poll_ms = args.poll_ms;
+    opts.duration_ms = args.duration_ms;
+    opts.json = args.json;
+
+    std::vector<std::shared_ptr<const void>> schema_owners;
+    if (args.schema_name != "none" || !args.xml.empty()) {
+        std::vector<std::filesystem::path> abs_xml;
+        abs_xml.reserve(args.xml.size());
+        for (const auto& p : args.xml) abs_xml.push_back(std::filesystem::absolute(p));
+        ResolvedSchemaBinding binding{};
+        const int rc = resolve_single_schema(args.schema_name, abs_xml, args, schema_owners, binding);
+        if (rc != 0) return rc;
+        opts.schema = binding.descriptor;
+        opts.wire_hints = binding.hints;
+    }
+
+    if (opts.follow) {
+        interrupted.store(0, std::memory_order_relaxed);
+        struct sigaction sa{};
+        sa.sa_handler = signal_handler;
+        sigemptyset(&sa.sa_mask);
+        sa.sa_flags = 0;
+        (void)::sigaction(SIGINT, &sa, nullptr);
+        (void)::sigaction(SIGTERM, &sa, nullptr);
+        opts.interrupted = &interrupted;
+    }
+
+    return nf::cli::run_journal_query(opts);
+}
+
+bool contains_control_chars(std::string_view sv) noexcept {
+    for (const unsigned char c : sv) {
+        if (c == '\t' || c == '\n' || c == '\r' || c == '\0') return true;
+    }
+    return false;
+}
+
+std::vector<std::string_view> split_tabs(std::string_view line) {
+    std::vector<std::string_view> parts;
+    std::size_t pos = 0;
+    while (true) {
+        const std::size_t tab = line.find('\t', pos);
+        if (tab == std::string_view::npos) {
+            parts.push_back(line.substr(pos));
+            break;
+        }
+        parts.push_back(line.substr(pos, tab - pos));
+        pos = tab + 1;
+    }
+    return parts;
+}
+
+int ctl_command(const Arguments &args) {
+    if (contains_control_chars(args.operation) ||
+        contains_control_chars(args.ctl_session) ||
+        contains_control_chars(args.ctl_reason) ||
+        contains_control_chars(args.config.string())) {
+        return problem(args, {nf::ErrorCode::invalid_value},
+                       "control parameters cannot contain tab or newline characters");
+    }
+
+    std::string req = args.operation;
+    if (args.operation == "activate" || args.operation == "reconnect" ||
+        args.operation == "remove-session") {
+        req.push_back('\t');
+        req.append(args.ctl_session);
+    } else if (args.operation == "deactivate" || args.operation == "logout" ||
+               args.operation == "reset-seq") {
+        req.push_back('\t');
+        req.append(args.ctl_session);
+        if (!args.ctl_reason.empty()) {
+            req.push_back('\t');
+            req.append(args.ctl_reason);
+        }
+    } else if (args.operation == "adjust-seq") {
+        req.push_back('\t');
+        req.append(args.ctl_session);
+        req.push_back('\t');
+        req.append(std::to_string(args.ctl_next_in));
+        req.push_back('\t');
+        req.append(std::to_string(args.ctl_next_out));
+        if (!args.ctl_reason.empty()) {
+            req.push_back('\t');
+            req.append(args.ctl_reason);
+        }
+    } else if (args.operation == "reload") {
+        if (!args.config.empty()) {
+            req.push_back('\t');
+            req.append(std::filesystem::absolute(args.config).string());
+        }
+    }
+
+    std::string response;
+    const auto st = nf::cli::control_socket_request(args.control_socket, req, response);
+    if (!st.ok()) {
+        return problem(args, st,
+                       "failed to reach control socket " + args.control_socket.string(), 1);
+    }
+    std::cout << response << '\n';
+    return response.find("\"ok\":true") != std::string::npos ? 0 : 1;
+}
+
 int inspect_journal(const Arguments &args) {
     nf::JournalConfig config;
     const auto path = std::filesystem::absolute(args.path).string();
@@ -895,9 +1091,243 @@ int run_engine_instance(EngineInstance &engine, const nf::ConfigDocument &config
     const auto start = std::chrono::steady_clock::now();
     std::set<std::string> published_listeners;
     std::map<std::string, nf::SessionState> displayed_states;
+    std::set<std::string> live_sessions;
+    for (const auto& s : configuration.initiators) live_sessions.insert(s.name);
+    for (const auto& s : configuration.acceptors) live_sessions.insert(s.name);
+    std::vector<ApplicationSchema> reloaded_schemas;
+
+    const std::filesystem::path control_path =
+        !args.control_socket.empty() ? std::filesystem::absolute(args.control_socket)
+                                     : configuration.control_socket;
+    nf::cli::ControlSocketServer ctl_server;
+    if (!control_path.empty()) {
+        const auto bound = ctl_server.bind(control_path);
+        if (!bound.ok()) {
+            engine.request_stop();
+            owner.join();
+            return problem(args, bound,
+                           "cannot bind control socket " + control_path.string(), 1);
+        }
+        if (args.json) {
+            std::cout << "{\"event\":\"control_socket\",\"path\":"
+                      << quote(control_path.string()) << "}\n";
+        } else {
+            std::cout << "CONTROL_SOCKET " << control_path.string() << '\n';
+        }
+        std::cout.flush();
+    }
+
+    bool ctl_stop_requested = false;
+    const auto handle_ctl = [&](std::string_view request_line) -> std::string {
+        const auto parts = split_tabs(request_line);
+        if (parts.empty() || parts[0].empty()) {
+            return "{\"ok\":false,\"error\":\"empty command\"}";
+        }
+        const std::string_view op = parts[0];
+        const auto status_json = [&](nf::Status st, std::string_view detail = {}) -> std::string {
+            if (st.ok()) {
+                std::string out = "{\"ok\":true,\"command\":" + quote(op);
+                if (!detail.empty()) out += ",\"detail\":" + quote(detail);
+                out.push_back('}');
+                return out;
+            }
+            return "{\"ok\":false,\"command\":" + quote(op) +
+                   ",\"code\":" + std::to_string(static_cast<unsigned>(st.code)) +
+                   ",\"error\":" + quote(detail.empty() ? st.message() : detail) + "}";
+        };
+
+        if (op == "status" || op == "sessions") {
+            constexpr std::string_view state_names[]{
+                "disconnected", "awaiting_logon", "active", "logout_pending", "closed", "failed"};
+            std::string out = "{\"ok\":true,\"sessions\":[";
+            bool first = true;
+            for (const auto& name : live_sessions) {
+                const auto snap_res = engine.snapshot(name);
+                if (!snap_res.ok()) continue;
+                const auto& s = snap_res.value();
+                if (!first) out.push_back(',');
+                first = false;
+                const auto st_idx = static_cast<std::size_t>(s.state);
+                const auto st_name = st_idx < 6 ? state_names[st_idx] : std::string_view{"unknown"};
+                out += "{\"name\":" + quote(s.name) +
+                       ",\"state\":" + quote(st_name) +
+                       ",\"deactivated\":" + (s.deactivated ? "true" : "false") +
+                       ",\"generation\":" + std::to_string(s.generation) +
+                       ",\"next_inbound_seq\":" + std::to_string(s.next_inbound_seq) +
+                       ",\"next_outbound_seq\":" + std::to_string(s.next_outbound_seq) +
+                       ",\"received_frames\":" + std::to_string(s.received_frames) +
+                       ",\"business_deliveries\":" + std::to_string(s.business_deliveries) +
+                       ",\"pending_messages\":" + std::to_string(s.pending_messages) + "}";
+            }
+            out += "]}";
+            return out;
+        }
+        if (op == "stop") {
+            ctl_stop_requested = true;
+            engine.request_stop();
+            return "{\"ok\":true,\"command\":\"stop\"}";
+        }
+        if (op == "activate") {
+            if (parts.size() < 2 || parts[1].empty())
+                return status_json({nf::ErrorCode::invalid_value}, "missing session name");
+            return status_json(engine.activate_session(parts[1]), parts[1]);
+        }
+        if (op == "deactivate") {
+            if (parts.size() < 2 || parts[1].empty())
+                return status_json({nf::ErrorCode::invalid_value}, "missing session name");
+            const std::string_view reason = parts.size() >= 3 ? parts[2] : std::string_view{};
+            return status_json(engine.deactivate_session(parts[1], reason), parts[1]);
+        }
+        if (op == "logout") {
+            if (parts.size() < 2 || parts[1].empty())
+                return status_json({nf::ErrorCode::invalid_value}, "missing session name");
+            const std::string_view reason = parts.size() >= 3 ? parts[2] : std::string_view{};
+            return status_json(engine.request_logout(parts[1], reason), parts[1]);
+        }
+        if (op == "reconnect") {
+            if (parts.size() < 2 || parts[1].empty())
+                return status_json({nf::ErrorCode::invalid_value}, "missing session name");
+            return status_json(engine.request_reconnect(parts[1]), parts[1]);
+        }
+        if (op == "reset-seq") {
+            if (parts.size() < 2 || parts[1].empty())
+                return status_json({nf::ErrorCode::invalid_value}, "missing session name");
+            const std::string_view reason =
+                (parts.size() >= 3 && !parts[2].empty()) ? parts[2] : std::string_view{"admin sequence reset"};
+            return status_json(engine.request_sequence_reset(parts[1], reason), parts[1]);
+        }
+        if (op == "adjust-seq") {
+            if (parts.size() < 4 || parts[1].empty())
+                return status_json({nf::ErrorCode::invalid_value}, "missing adjust-seq arguments");
+            std::uint64_t next_in = 0, next_out = 0;
+            const auto r1 = std::from_chars(parts[2].data(), parts[2].data() + parts[2].size(), next_in);
+            const auto r2 = std::from_chars(parts[3].data(), parts[3].data() + parts[3].size(), next_out);
+            if (r1.ec != std::errc{} || r1.ptr != parts[2].data() + parts[2].size() || next_in == 0 ||
+                r2.ec != std::errc{} || r2.ptr != parts[3].data() + parts[3].size() || next_out == 0) {
+                return status_json({nf::ErrorCode::invalid_value}, "invalid sequence numbers");
+            }
+            const std::string_view reason =
+                (parts.size() >= 5 && !parts[4].empty()) ? parts[4] : std::string_view{"admin sequence adjust"};
+            return status_json(engine.adjust_sequences(parts[1], next_in, next_out, reason), parts[1]);
+        }
+        if (op == "remove-session") {
+            if (parts.size() < 2 || parts[1].empty())
+                return status_json({nf::ErrorCode::invalid_value}, "missing session name");
+            const auto st = engine.remove_session(parts[1]);
+            if (st.ok()) {
+                live_sessions.erase(std::string{parts[1]});
+                displayed_states.erase(std::string{parts[1]});
+            }
+            return status_json(st, parts[1]);
+        }
+        if (op == "reload") {
+            const std::filesystem::path reload_path =
+                (parts.size() >= 2 && !parts[1].empty())
+                    ? std::filesystem::path{parts[1]}
+                    : std::filesystem::absolute(args.config);
+            const auto loaded = nf::load_config(reload_path);
+            if (!loaded.ok()) {
+                return "{\"ok\":false,\"command\":\"reload\",\"error\":\"config validation failed\"}";
+            }
+            ApplicationSchema reload_schema;
+            if (load_application_schema(*loaded.document, args, reload_schema) != 0) {
+                return "{\"ok\":false,\"command\":\"reload\",\"error\":\"schema validation failed\"}";
+            }
+            nf::ConfigDocument doc = *loaded.document;
+            const auto apply_binding = [&](const std::string& name, nf::SessionSettings& settings) {
+                ResolvedSchemaBinding binding = reload_schema.engine_default;
+                if (const auto it = reload_schema.session_overrides.find(name);
+                    it != reload_schema.session_overrides.end()) {
+                    binding = it->second;
+                }
+                settings.schema = binding.descriptor;
+                settings.schema_wire_hints = binding.hints;
+            };
+            for (auto& s : doc.initiators) apply_binding(s.name, s.settings);
+            for (auto& s : doc.acceptors) apply_binding(s.name, s.settings);
+
+            std::set<std::string> desired;
+            for (const auto& s : doc.initiators) desired.insert(s.name);
+            for (const auto& s : doc.acceptors) desired.insert(s.name);
+
+            std::vector<std::string> added;
+            std::vector<std::string> removed;
+            std::vector<std::string> err_msgs;
+            std::size_t unchanged = 0;
+
+            std::vector<std::string> to_remove;
+            for (const auto& existing : live_sessions) {
+                if (!desired.contains(existing)) to_remove.push_back(existing);
+            }
+            for (const auto& name : to_remove) {
+                const auto st = engine.remove_session(name);
+                if (st.ok()) {
+                    live_sessions.erase(name);
+                    displayed_states.erase(name);
+                    removed.push_back(name);
+                } else {
+                    err_msgs.push_back("remove " + name + ": " + std::string{st.message()});
+                }
+            }
+            for (const auto& init_cfg : doc.initiators) {
+                if (live_sessions.contains(init_cfg.name)) {
+                    ++unchanged;
+                    continue;
+                }
+                const auto st = engine.add_initiator(init_cfg);
+                if (st.ok()) {
+                    live_sessions.insert(init_cfg.name);
+                    added.push_back(init_cfg.name);
+                } else {
+                    err_msgs.push_back("add " + init_cfg.name + ": " + std::string{st.status().message()});
+                }
+            }
+            for (const auto& acc_cfg : doc.acceptors) {
+                if (live_sessions.contains(acc_cfg.name)) {
+                    ++unchanged;
+                    continue;
+                }
+                const auto st = engine.add_acceptor(acc_cfg);
+                if (st.ok()) {
+                    live_sessions.insert(acc_cfg.name);
+                    added.push_back(acc_cfg.name);
+                } else {
+                    err_msgs.push_back("add " + acc_cfg.name + ": " + std::string{st.status().message()});
+                }
+            }
+            if (!added.empty()) reloaded_schemas.push_back(std::move(reload_schema));
+
+            std::string out = std::string{"{\"ok\":"} + (err_msgs.empty() ? "true" : "false") +
+                              ",\"command\":\"reload\",\"added\":[";
+            for (std::size_t i = 0; i < added.size(); ++i) {
+                if (i != 0) out.push_back(',');
+                out += quote(added[i]);
+            }
+            out += "],\"removed\":[";
+            for (std::size_t i = 0; i < removed.size(); ++i) {
+                if (i != 0) out.push_back(',');
+                out += quote(removed[i]);
+            }
+            out += "],\"unchanged\":" + std::to_string(unchanged) + ",\"errors\":[";
+            for (std::size_t i = 0; i < err_msgs.size(); ++i) {
+                if (i != 0) out.push_back(',');
+                out += quote(err_msgs[i]);
+            }
+            out += "]}";
+            return out;
+        }
+        return status_json({nf::ErrorCode::invalid_value}, "unknown control command");
+    };
+
     std::uint64_t displayed_active = 0;
     std::uint64_t displayed_messages = 0;
-    while (!done.load(std::memory_order_acquire) && interrupted.load(std::memory_order_relaxed) == 0) {
+    while (!done.load(std::memory_order_acquire) &&
+           !ctl_stop_requested &&
+           interrupted.load(std::memory_order_relaxed) == 0) {
+        if (ctl_server.valid()) {
+            ctl_server.poll(handle_ctl);
+            if (ctl_stop_requested) break;
+        }
         for (const auto& listener : configuration.listeners) {
             if (published_listeners.contains(listener.name)) continue;
             const auto endpoint = engine.listener_endpoint(listener.name);
@@ -927,8 +1357,7 @@ int run_engine_instance(EngineInstance &engine, const nf::ConfigDocument &config
             else std::cout << snapshot.name << ": " << state << " generation=" << snapshot.generation << '\n';
             std::cout.flush();
         };
-        for (const auto& session : configuration.initiators) publish_state(session.name);
-        for (const auto& session : configuration.acceptors) publish_state(session.name);
+        for (const auto& name : live_sessions) publish_state(name);
         const auto current = active.load(std::memory_order_relaxed);
         if (current != displayed_active) {
             if (args.json)
@@ -950,6 +1379,7 @@ int run_engine_instance(EngineInstance &engine, const nf::ConfigDocument &config
             break;
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
+    ctl_server.close();
     engine.request_stop();
     owner.join();
     if (args.json)
@@ -1078,6 +1508,8 @@ int main(int argc, char **argv) {
             return args.operation == "frame" ? inspect_frame(args) : inspect_journal(args);
         if (args.command == "telemetry") return show_telemetry(args);
         if (args.command == "replay") return replay_journal(args);
+        if (args.command == "query" || args.command == "tail") return query_journal(args);
+        if (args.command == "ctl") return ctl_command(args);
         if (args.command == "schema") return check_schema(args);
         const auto loaded = nf::load_config(args.config);
         if (!loaded.ok())

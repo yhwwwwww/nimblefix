@@ -46,6 +46,7 @@ struct ConfigDocument {
     std::vector<int> cpu_cores;
     bool isolate_handshakes{false};
     int handshake_cpu_core{-1};
+    std::filesystem::path control_socket{};
 };
 
 struct ConfigLoadResult {

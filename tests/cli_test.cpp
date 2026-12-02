@@ -1,10 +1,13 @@
 #include "test_process_utils.hpp"
 
+#include <chrono>
 #include <csignal>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <map>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace tu = nimblefix::test_util;
@@ -417,6 +420,149 @@ int main(int argc, char** argv) {
                     "--xml", (root_repo / "schemas" / "standard" / "FIX44.xml").string(),
                     "--direction", "inbound", "--skip-admin", "--json"}).stdout_text;
                 CHECK(tu::json_int_field(rep_xml, "replayed_frames").value_or(0) == 1);
+            }
+
+            // --- Phase 5.2: Human-readable journal query & live tail ---
+            {
+                const auto q_human = exec_cli(binary, root, {
+                    "query", "--path", journals[0].string(), "--schema", "fix44",
+                    "--direction", "inbound", "--skip-admin",
+                    "--where", "Side=BUY && OrderQty>=1"}).stdout_text;
+                CHECK(q_human.find("NewOrderSingle(D)") != std::string::npos);
+                CHECK(q_human.find("Side(54)=1(BUY)") != std::string::npos);
+
+                const auto q_json = exec_cli(binary, root, {
+                    "query", "--path", journals[0].string(), "--schema", "fix44",
+                    "--direction", "inbound", "--skip-admin",
+                    "--where", "has(ClOrdID) && !(Side=SELL)", "--json"}).stdout_text;
+                CHECK(q_json.find("\"msg_name\":\"NewOrderSingle\"") != std::string::npos);
+                CHECK(q_json.find("\"enum\":\"BUY\"") != std::string::npos);
+
+                const auto q_none = exec_cli(binary, root, {
+                    "query", "--path", journals[0].string(), "--schema", "fix44",
+                    "--direction", "inbound", "--skip-admin",
+                    "--where", "Side=SELL || OrderQty>999999"}).stdout_text;
+                CHECK(q_none.empty());
+
+                const auto tail_out = exec_cli(binary, root, {
+                    "tail", "--path", journals[0].string(), "--schema", "fix44",
+                    "--direction", "inbound", "--skip-admin",
+                    "--poll-ms", "10", "--duration-ms", "150"}).stdout_text;
+                CHECK(tail_out.find("NewOrderSingle(D)") != std::string::npos);
+            }
+
+            // --- Phase 5.2: Live local control socket (`run --control-socket` + `ctl`) ---
+            {
+                const auto write_cfg = [](const std::filesystem::path& p, const std::string& content) {
+                    std::ofstream out(p, std::ios::binary | std::ios::trunc);
+                    out << content;
+                };
+                const auto ctl_sock = root / "nimblefix.ctl.sock";
+                const auto ctl_cfg = root / "ctl_live.toml";
+                const auto ctl_store = root / "ctl_state";
+                write_cfg(ctl_cfg,
+                    "version = 1\n"
+                    "[engine]\n"
+                    "dispatch = \"inline\"\n"
+                    "schema = \"none\"\n"
+                    "[engine.storage]\n"
+                    "directory = \"" + ctl_store.string() + "\"\n"
+                    "confirmation = \"appended\"\n"
+                    "[[listeners]]\n"
+                    "name = \"main\"\n"
+                    "endpoint = \"127.0.0.1:0\"\n"
+                    "[[sessions]]\n"
+                    "name = \"s1\"\n"
+                    "role = \"acceptor\"\n"
+                    "listener = \"main\"\n"
+                    "transport = \"FIX.4.4\"\n"
+                    "local_comp_id = \"GW\"\n"
+                    "remote_comp_id = \"CL1\"\n");
+
+                auto ctl_srv = tu::ChildProcess::spawn({
+                    binary.string(), "run", "--config", ctl_cfg.string(),
+                    "--control-socket", ctl_sock.string(), "--json"}, root);
+
+                std::uint16_t ctl_port = 0;
+                bool saw_ctl_sock = false;
+                for (int tries = 0; tries < 20 && (!saw_ctl_sock || ctl_port == 0); ++tries) {
+                    const auto line = ctl_srv.read_stdout_line(5'000);
+                    CHECK(line.has_value());
+                    if (!line) break;
+                    const auto ev = tu::json_string_field(*line, "event");
+                    if (ev == "control_socket") saw_ctl_sock = true;
+                    if (ev == "listening") {
+                        ctl_port = static_cast<std::uint16_t>(tu::json_int_field(*line, "port").value_or(0));
+                    }
+                }
+                CHECK(saw_ctl_sock && ctl_port > 0);
+
+                // 1. status
+                const auto st1 = exec_cli(binary, root, {"ctl", "--socket", ctl_sock.string(), "status"}).stdout_text;
+                CHECK(st1.find("\"ok\":true") != std::string::npos);
+                CHECK(st1.find("\"name\":\"s1\"") != std::string::npos);
+                CHECK(st1.find("\"deactivated\":false") != std::string::npos);
+
+                // 2. deactivate & verify
+                const auto deact = exec_cli(binary, root, {
+                    "ctl", "--socket", ctl_sock.string(), "deactivate",
+                    "--session", "s1", "--reason", "maintenance"}).stdout_text;
+                CHECK(deact.find("\"ok\":true") != std::string::npos);
+                std::this_thread::sleep_for(std::chrono::milliseconds(30));
+                const auto st2 = exec_cli(binary, root, {"ctl", "--socket", ctl_sock.string(), "status"}).stdout_text;
+                CHECK(st2.find("\"deactivated\":true") != std::string::npos);
+
+                // 3. activate & verify
+                const auto act = exec_cli(binary, root, {
+                    "ctl", "--socket", ctl_sock.string(), "activate", "--session", "s1"}).stdout_text;
+                CHECK(act.find("\"ok\":true") != std::string::npos);
+                std::this_thread::sleep_for(std::chrono::milliseconds(30));
+                const auto st3 = exec_cli(binary, root, {"ctl", "--socket", ctl_sock.string(), "status"}).stdout_text;
+                CHECK(st3.find("\"deactivated\":false") != std::string::npos);
+
+                // 4. live config reload: remove s1, add s2, then verify live Logon on s2!
+                write_cfg(ctl_cfg,
+                    "version = 1\n"
+                    "[engine]\n"
+                    "dispatch = \"inline\"\n"
+                    "schema = \"none\"\n"
+                    "[engine.storage]\n"
+                    "directory = \"" + ctl_store.string() + "\"\n"
+                    "confirmation = \"appended\"\n"
+                    "[[listeners]]\n"
+                    "name = \"main\"\n"
+                    "endpoint = \"127.0.0.1:0\"\n"
+                    "[[sessions]]\n"
+                    "name = \"s2\"\n"
+                    "role = \"acceptor\"\n"
+                    "listener = \"main\"\n"
+                    "transport = \"FIX.4.4\"\n"
+                    "local_comp_id = \"GW\"\n"
+                    "remote_comp_id = \"CL2\"\n");
+                const auto rel = exec_cli(binary, root, {"ctl", "--socket", ctl_sock.string(), "reload"}).stdout_text;
+                CHECK(rel.find("\"ok\":true") != std::string::npos);
+                CHECK(rel.find("\"added\":[\"s2\"]") != std::string::npos);
+                CHECK(rel.find("\"removed\":[\"s1\"]") != std::string::npos);
+                std::this_thread::sleep_for(std::chrono::milliseconds(30));
+
+                {
+                    auto c2 = tu::RawTcpSocket::connect_loopback(ctl_port);
+                    c2.send_all(tu::make_fix_wire("FIX.4.4", 1, "A", "CL2", "GW", {{98, "0"}, {108, "30"}}));
+                    auto r2 = c2.read_fix_frame(5'000);
+                    CHECK(r2.has_value() && (*r2)["35"] == "A");
+                }
+
+                // 5. remove-session s2
+                const auto rm = exec_cli(binary, root, {
+                    "ctl", "--socket", ctl_sock.string(), "remove-session", "--session", "s2"}).stdout_text;
+                CHECK(rm.find("\"ok\":true") != std::string::npos);
+
+                // 6. graceful stop via ctl
+                const auto stopped = exec_cli(binary, root, {"ctl", "--socket", ctl_sock.string(), "stop"}).stdout_text;
+                CHECK(stopped.find("\"ok\":true") != std::string::npos);
+
+                const auto ctl_done = ctl_srv.wait_exit(10'000);
+                CHECK(ctl_done.exit_code == 0);
             }
         }
     } catch (const std::exception& e) {

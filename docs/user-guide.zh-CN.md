@@ -603,11 +603,18 @@ auto stats = nimblefix::JournalReplayer::replay(opts,
 nimblefix doctor --json
 nimblefix init --directory ./demo
 nimblefix validate --config ./demo/acceptor.toml --json
-nimblefix run --config ./demo/acceptor.toml
+nimblefix run --config ./demo/acceptor.toml --control-socket /tmp/nimblefix.ctl.sock
+nimblefix ctl --socket /tmp/nimblefix.ctl.sock status
+nimblefix ctl --socket /tmp/nimblefix.ctl.sock deactivate --session buy-side --reason "maintenance"
+nimblefix ctl --socket /tmp/nimblefix.ctl.sock reload
+nimblefix query --path ./demo/state/.../session.nfxj --schema fix44 --skip-admin --where "Side=BUY && OrderQty>=100"
+nimblefix tail --path ./demo/state/.../session.nfxj --schema fix44 --skip-admin --json
 nimblefix telemetry --path ./demo/telemetry.nfxt --prometheus
 nimblefix replay --path ./demo/state/.../session.nfxj --schema fix44 --direction inbound --timing original --endpoint 127.0.0.1:9876
 nimblefix schema generate --xml schemas/standard/FIXT11.xml --xml schemas/standard/FIX50SP2.xml --namespace venue --output venue_50sp2.hpp
 ```
+
+如需参考独立于核心库之外的多分片 FIX 路由与零热路径开销 `JournalTailer` DropCopy 旁路网关实现，请参见 [examples/router_dropcopy.cpp](../examples/router_dropcopy.cpp)（可运行 `router-dropcopy-example --self-test` 验证）。
 
 ---
 

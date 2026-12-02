@@ -74,10 +74,12 @@ To keep `nimblefix_core` lean, the following belong in **optional Layer 3 module
 - **Async & sync ack modes**: Use lock-free `JournalTailer` for zero-hot-path-impact asynchronous replication by default, with an optional synchronous replica-ack hook before wire transmission for zero-message-loss deployments.
 - **Symmetric role swap for failback**: When Standby promotes to Primary, a recovered former Primary restarts as a Standby sink and catches up via reverse `.nfxj` replication (`B -> A`). Replicating raw journal records (outbound frames, inbound processed sequence cursors, and epoch transitions)—rather than business-only DropCopy—preserves full sequence continuity and `ResendRequest` history across failback.
 
-### 5.2 [Planned] Human-Readable Journal Query CLI, Live Control Socket & Reference Router
-- **Human-readable query & live tail**: Add tag/expression filtering, schema enum name decoding, and live `tail` to the `nimblefix` CLI.
-- **Local control socket (`nimblefix ctl`)**: Expose runtime session admin actions over an optional local Unix domain socket.
-- **Standalone reference FIX Router / DropCopy gateway**: Build a tag-rule routing and DropCopy reference application on top of `ShardedEngine`, `FlatMessageView`, and `JournalTailer` outside the core library.
+### 5.2 [Done] Human-Readable Journal Query CLI, Live Control Socket & Reference Router
+- **Implemented**:
+  - **Human-readable journal query & live tail (`nimblefix query` / `nimblefix tail`)**: Added `tools/nimblefix/query.{hpp,cpp}` on top of lock-free `JournalTailer` + `SchemaDescriptor`, supporting compound `--where` boolean expressions (`&&`/`AND`, `||`/`OR`, `!`/`NOT`, parentheses, `has()`, `=`, `!=`, `~=`, `<`/`<=`/`>`/`>=` with exact `Decimal` comparison and schema enum description matching such as `Side=BUY`), human-readable message/field/enum decoding (`NewOrderSingle(D)`, `Side(54)=1(BUY)`), NDJSON (`--json`) output, and live `--follow` / `tail` streaming.
+  - **Local control socket (`nimblefix run --control-socket` + `nimblefix ctl`)**: Added `tools/nimblefix/control_socket.{hpp,cpp}` (`0600` Unix domain socket, configurable via `--control-socket` or `[engine] control_socket` in TOML) exposing runtime `status`/`sessions`, `activate`, `deactivate`, `logout`, `reconnect`, `reset-seq`, `adjust-seq`, `remove-session`, live TOML `reload` (diffing and dynamically calling `add_initiator`/`add_acceptor`/`remove_session` without restarting the reactor), and graceful `stop`.
+  - **Standalone reference FIX Router & DropCopy gateway**: Added `examples/router_dropcopy.cpp` (`router-dropcopy-example --self-test`) outside `nimblefix_core`, combining `ShardedEngine<FlatSchema, Inline>` (`isolate_handshakes = true`), `ExDestination`/`Symbol` tag-rule routing + `ClOrdID` reverse `ExecutionReport` routing, and a zero-hot-path-impact out-of-band DropCopy sidecar auto-discovering and tailing client `.nfxj` journals via `JournalTailer` (`O_RDONLY`).
+- **Verified Result**: Extended `cli` test (covering `query`, `tail`, and live `run --control-socket` + `ctl` `status`/`deactivate`/`activate`/`reload` + live Logon/`remove-session`/`stop`) and `router-dropcopy` end-to-end test pass cleanly under ASan+UBSan.
 
 ---
 
