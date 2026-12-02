@@ -13,8 +13,8 @@ NimbleFIX 采用三层模块化 C++20 架构，围绕确定性的亚微秒级热
 ```text
 +-----------------------------------------------------------------------------+
 | Full Runtime: 多会话 Engine、多核 ShardedEngine、Acceptor、Inline/Queued     |
-|               工作池、可插拔 IoBackend（epoll / busy_poll / io_uring）、     |
-|               MPSC Sender、SPSC ProducerLane、会话窗口调度                   |
+|               工作池、可插拔 IoBackend（epoll / busy_poll / io_uring /         |
+|               tcpdirect）、MPSC Sender、SPSC ProducerLane、会话窗口调度      |
 |               (NimbleFIX::nimblefix)                                        |
 +-----------------------------------------------------------------------------+
 | Core + TLS:   DirectTlsTransport（OpenSSL 3、TLS 1.2/1.3、CA/SAN、mTLS）     |
@@ -92,6 +92,7 @@ NimbleFIX 采用三层模块化 C++20 架构，围绕确定性的亚微秒级热
 - **`epoll`（默认）**：通用就绪事件循环，无额外依赖。
 - **`busy_poll`**：零休眠非阻塞轮询，适合独占隔离核追求最低单会话延迟。
 - **`io_uring`（可选 Linux Proactor）**：基于 `liburing`（`IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN | IORING_SETUP_R_DISABLED`），批量提交异步 `IORING_OP_RECV` / `IORING_OP_SEND`，空闲时干净休眠。
+- **`tcpdirect`（可选 Solarflare/AMD `zf` 内核旁路）**：基于 `libonload_zf`（`zf_stack`、`zf_muxer_set`、`zft_zc_recv` / `zft_zc_recv_done_some`、CTPIO `zft_send_single` + `zft_send` 聚合回退、ET-to-LT 就绪追踪以及 `zf_waitable_fd_prime` + `eventfd` 休眠唤醒集成）。仅支持明文 IPv4；每个 `Engine` / `ShardedEngine` 分片独占独立 `zf_stack`（不支持跨分片 Acceptor 套接字移交及基于 OS fd 的 OpenSSL TLS，配置时返回 `ErrorCode::unsupported`）。
 
 ### 多核 `ShardedEngine`
 面向多核高并发场景（`<nimblefix/sharded_engine.hpp>`）：

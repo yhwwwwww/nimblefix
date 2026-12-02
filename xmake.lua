@@ -52,6 +52,17 @@ option("io_uring")
     set_description("Enable optional Linux io_uring Proactor I/O backend (system liburing)")
 option_end()
 
+option("tcpdirect")
+    set_default(false)
+    set_showmenu(true)
+    set_description("Enable optional Solarflare/AMD TCPDirect (zf) kernel-bypass I/O backend (libonload_zf)")
+option_end()
+
+option("tcpdirect_dir")
+    set_showmenu(true)
+    set_description("Optional Solarflare/AMD Onload TCPDirect installation prefix")
+option_end()
+
 option("xml")
     set_default(false)
     set_showmenu(true)
@@ -121,6 +132,15 @@ target("nimblefix")
     if has_config("io_uring") then
         add_defines("NIMBLEFIX_ENABLE_IO_URING=1")
         add_syslinks("uring", {public = true})
+    end
+    if has_config("tcpdirect") then
+        add_defines("NIMBLEFIX_ENABLE_TCPDIRECT=1")
+        if has_config("tcpdirect_dir") then
+            local td_dir = get_config("tcpdirect_dir")
+            add_sysincludedirs(path.join(td_dir, "include"))
+            add_linkdirs(path.join(td_dir, "lib"), path.join(td_dir, "lib64"), {public = true})
+        end
+        add_syslinks("onload_zf", {public = true})
     end
 target_end()
 

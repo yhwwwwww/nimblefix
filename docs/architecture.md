@@ -13,8 +13,8 @@ NimbleFIX is structured as a three-layer C++20 FIX protocol library. Every hot-p
 ```text
 +-----------------------------------------------------------------------------+
 | Full Runtime: Multi-Session Engine, ShardedEngine, Acceptor, Inline/Queued  |
-|               Workers, Pluggable IoBackend (epoll / busy_poll / io_uring),  |
-|               MPSC Sender, SPSC ProducerLane, Scheduler                     |
+|               Workers, Pluggable IoBackend (epoll / busy_poll / io_uring /  |
+|               tcpdirect), MPSC Sender, SPSC ProducerLane, Scheduler         |
 |               (NimbleFIX::nimblefix)                                        |
 +-----------------------------------------------------------------------------+
 | Core + TLS:   DirectTlsTransport (OpenSSL 3, TLS 1.2/1.3, CA/SAN, mTLS)     |
@@ -92,6 +92,7 @@ OS readiness/completion handling is abstracted behind `IoBackend` (`<nimblefix/i
 - **`epoll` (default)**: General-purpose readiness loop with zero extra dependencies.
 - **`busy_poll`**: Zero-sleep nonblocking poll loop for dedicated cores targeting minimum single-session latency.
 - **`io_uring` (optional Linux Proactor)**: Uses `liburing` with `IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN | IORING_SETUP_R_DISABLED`, submitting asynchronous `IORING_OP_RECV` and `IORING_OP_SEND` batches while sleeping cleanly when idle.
+- **`tcpdirect` (optional Solarflare/AMD `zf` kernel-bypass)**: Uses `libonload_zf` (`zf_stack`, `zf_muxer_set`, `zft_zc_recv` / `zft_zc_recv_done_some`, CTPIO `zft_send_single` with `zft_send` scatter-gather fallback, ET-to-LT readiness tracking, and `zf_waitable_fd_prime` + `eventfd` sleep integration). Plaintext IPv4 only; each `Engine` / `ShardedEngine` shard owns its dedicated `zf_stack` (cross-shard acceptor socket handoff and OpenSSL fd-based TLS are rejected with `ErrorCode::unsupported`).
 
 ### Multi-Core `ShardedEngine`
 For multi-core deployments scaling across many concurrent sessions (`<nimblefix/sharded_engine.hpp>`):

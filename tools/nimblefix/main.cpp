@@ -1030,16 +1030,19 @@ int doctor(const Arguments &args) {
         std::cout << "{\"version\":" << quote(version)
                   << ",\"tls\":" << (nf::tls_available() ? "true" : "false")
                   << ",\"io_uring\":" << (nf::io_uring_available() ? "true" : "false")
+                  << ",\"tcpdirect\":" << (nf::tcpdirect_available() ? "true" : "false")
                   << ",\"xml\":" << (xml ? "true" : "false") << ",\"fix44\":" << (std_schemas ? "true" : "false")
                   << ",\"schemas\":" << (std_schemas ? "[\"fix42\",\"fix43\",\"fix44\",\"fix50sp2\"]" : "[]")
                   << ",\"benchmarks\":" << (bench ? "true" : "false")
                   << ",\"journal_format\":2,\"configuration_version\":1,\"source_api\":\"0.4.x\""
                   << ",\"confirmation\":\"appended\",\"dispatch\":[\"inline\",\"queued\"],\"io_backends\":[\"epoll\",\"busy_poll\""
                   << (nf::io_uring_available() ? ",\"io_uring\"" : "")
+                  << (nf::tcpdirect_available() ? ",\"tcpdirect\"" : "")
                   << "],\"platform\":\"Linux\"}\n";
     else
         std::cout << "NimbleFIX " << version << "\nTLS: " << (nf::tls_available() ? "OpenSSL" : "not built")
                   << "\nio_uring: " << (nf::io_uring_available() ? "liburing" : "not built")
+                  << "\nTCPDirect: " << (nf::tcpdirect_available() ? "libonload_zf" : "not built")
                   << "\nXML: " << (xml ? "libxml2" : "not built")
                   << "\nSchemas: " << (std_schemas ? "fix42, fix43, fix44, fix50sp2" : "not built")
                   << "\nBenchmarks: " << (bench ? "built" : "not built") << "\nDispatch: inline, queued\nStore: mmap appended, v2\n";

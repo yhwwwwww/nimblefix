@@ -529,7 +529,7 @@ class Loader {
                   "max_pending_inbound_messages",
                   "max_pending_inbound_bytes", "max_pending_sender_messages", "max_pending_sender_bytes",
                   "sender_receipt_capacity", "max_producer_lanes_per_session", "diagnostic_capacity", "queued",
-                  "io_backend", "idle_strategy", "idle_spin_iterations", "idle_yield_iterations",
+                  "io_backend", "tcpdirect", "idle_strategy", "idle_spin_iterations", "idle_yield_iterations",
                   "cpu_core", "shards", "cpu_cores", "telemetry_path", "telemetry_stage_probes"});
             const auto dispatch = string(*engine, "dispatch", "engine", "inline");
             if (dispatch == "queued")
@@ -545,11 +545,53 @@ class Loader {
                 if (!io_uring_available())
                     error(engine->get("io_backend"), "engine.io_backend", "io_uring support was not enabled at build time");
                 document.engine.io_backend.kind = IoBackendKind::io_uring;
+            } else if (backend == "tcpdirect") {
+                if (!tcpdirect_available())
+                    error(engine->get("io_backend"), "engine.io_backend", "tcpdirect support was not enabled at build time or Solarflare driver is unavailable");
+                document.engine.io_backend.kind = IoBackendKind::tcpdirect;
             } else {
-                error(engine->get("io_backend"), "engine.io_backend", "epoll, busy_poll or io_uring");
+                error(engine->get("io_backend"), "engine.io_backend", "epoll, busy_poll, io_uring or tcpdirect");
+            }
+            if (const auto *td = table(*engine, "tcpdirect", "engine")) {
+                keys(*td, "engine.tcpdirect",
+                     {"interface", "ctpio_mode", "rx_ring_max", "tx_ring_max",
+                      "max_tcp_endpoints", "alt_count", "reactor_spin_count",
+                      "tcp_delayed_ack", "rx_timestamping", "tx_timestamping"});
+                auto &tc = document.engine.io_backend.tcpdirect_config;
+                tc.interface = string(*td, "interface", "engine.tcpdirect", {}, backend == "tcpdirect");
+                const auto ctpio = string(*td, "ctpio_mode", "engine.tcpdirect", "default");
+                if (ctpio == "default")
+                    tc.ctpio_mode = TcpDirectCtpioMode::default_mode;
+                else if (ctpio == "ct")
+                    tc.ctpio_mode = TcpDirectCtpioMode::ct;
+                else if (ctpio == "sf")
+                    tc.ctpio_mode = TcpDirectCtpioMode::sf;
+                else if (ctpio == "sf-np")
+                    tc.ctpio_mode = TcpDirectCtpioMode::sf_np;
+                else if (ctpio == "no")
+                    tc.ctpio_mode = TcpDirectCtpioMode::disabled;
+                else
+                    error(td->get("ctpio_mode"), "engine.tcpdirect.ctpio_mode",
+                          "default, ct, sf, sf-np or no");
+                tc.rx_ring_max = static_cast<std::uint32_t>(
+                    integer(*td, "rx_ring_max", "engine.tcpdirect", 0, 0, 65'536));
+                tc.tx_ring_max = static_cast<std::uint32_t>(
+                    integer(*td, "tx_ring_max", "engine.tcpdirect", 0, 0, 65'536));
+                tc.max_tcp_endpoints = static_cast<std::uint32_t>(
+                    integer(*td, "max_tcp_endpoints", "engine.tcpdirect", 0, 0, 4096));
+                tc.alt_count = static_cast<std::uint32_t>(
+                    integer(*td, "alt_count", "engine.tcpdirect", 0, 0, 64));
+                tc.reactor_spin_count = static_cast<std::uint32_t>(
+                    integer(*td, "reactor_spin_count", "engine.tcpdirect", 1, 0, 1'000'000));
+                tc.tcp_delayed_ack = boolean(*td, "tcp_delayed_ack", "engine.tcpdirect", false);
+                tc.rx_timestamping = boolean(*td, "rx_timestamping", "engine.tcpdirect", false);
+                tc.tx_timestamping = boolean(*td, "tx_timestamping", "engine.tcpdirect", false);
+            } else if (backend == "tcpdirect") {
+                error(engine->get("io_backend"), "engine.tcpdirect.interface",
+                      "a Solarflare/AMD NIC interface name (set [engine.tcpdirect] interface = \"...\")");
             }
             const auto idle = string(*engine, "idle_strategy", "engine",
-                                     backend == "busy_poll" ? "busy_spin" : "sleep");
+                                     (backend == "busy_poll" || backend == "tcpdirect") ? "busy_spin" : "sleep");
             if (idle == "sleep")
                 document.engine.io_backend.idle_strategy = IdleStrategy::sleep;
             else if (idle == "busy_spin")

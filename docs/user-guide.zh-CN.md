@@ -249,7 +249,7 @@ namespace fix = nimblefix::fix44;
 int main() {
     nf::EngineConfig cfg{};
     cfg.storage.directory = "./state/gateway";
-    cfg.io_backend = nf::IoBackendConfig::epoll();                // ::epoll() | ::busy_poll() | ::io_uring()
+    cfg.io_backend = nf::IoBackendConfig::epoll();                // ::epoll() | ::busy_poll() | ::io_uring() | ::tcpdirect("ens1f0")
     cfg.io_backend.idle_strategy = nf::IdleStrategy::sleep;       // sleep | busy_spin | hybrid_backoff
     // 使用 Queued 策略时可设置工作线程数：
     // cfg.queued.worker_threads = 4;
@@ -672,3 +672,36 @@ leg50.settings.use_schema<nf::fix50sp2::Schema>();
   ```
 - **交易时段边界自动重置序号（EOD/BOD）**：同时开启 `settings.allow_sequence_reset = true`、`settings.schedule.enabled = true` 与 `settings.schedule.reset_on_schedule_boundary = true`，即可在配置的 UTC 会话时间窗切换时自动推进 Epoch 并重置序列号。
 - **低延迟套接字调优（`SocketOptions`）**：在 `DirectInitiatorConfig`、`InitiatorConfig`、`ListenerConfig` 或 `DirectTlsTransport::set_socket_options(sock_opts)` 上配置数字源地址绑定（`local_bind_ip` / `local_bind_port`）、`tcp_quickack = true`（Linux 读后自动重武装）、`so_busy_poll_us` 以及 `send_buffer_bytes` / `recv_buffer_bytes`。
+
+### 7.4 Solarflare / AMD TCPDirect（`zf`）内核旁路后端
+
+在配备 Solarflare / AMD 网卡与 Onload TCPDirect SDK 的主机上，通过 CMake `-DNIMBLEFIX_ENABLE_TCPDIRECT=ON`（可选 `-DNIMBLEFIX_TCPDIRECT_DIR=/opt/onload`）或 `xmake f --tcpdirect=y`（可选 `--tcpdirect_dir=/opt/onload`）链接系统 `libonload_zf`：
+
+```cpp
+nf::EngineConfig cfg{};
+cfg.storage.directory = "./state/gateway";
+cfg.cpu_core = 2; // 将协议线程固定至网卡同 NUMA 节点的隔离核
+cfg.io_backend = nf::IoBackendConfig::tcpdirect(
+    "ens1f0", nf::IdleStrategy::busy_spin, nf::TcpDirectCtpioMode::ct);
+cfg.io_backend.tcpdirect_config.rx_ring_max = 1024;
+cfg.io_backend.tcpdirect_config.tx_ring_max = 1024;
+```
+
+在 `nimblefix` CLI TOML 配置文件中启用：
+
+```toml
+[engine]
+io_backend = "tcpdirect"
+idle_strategy = "busy_spin"
+cpu_core = 2
+
+[engine.tcpdirect]
+interface = "ens1f0"
+ctpio_mode = "ct" # default | ct | sf | sf-np | no
+tcp_delayed_ack = false
+```
+
+使用边界说明：
+- **仅支持明文 IPv4**：TCPDirect zocket 为用户态 IPv4 连接，不暴露内核文件描述符；IPv6 地址与基于 OS fd 的 OpenSSL TLS 会返回 `ErrorCode::unsupported`。
+- **单栈归属**：在 `ShardedEngine` 中每个分片各自创建独立 `zf_stack`（多核 Initiator 分片完全独立可用；跨分片 Acceptor 移交因 `zft` 不能跨 `zf_stack` 迁移，会返回 `ErrorCode::unsupported`）。
+- **OpenOnload 兼容**：标准 POSIX 后端（`epoll` / `busy_poll`）及 Layer 0 `DirectInitiator` 无需重新编译即可直接配合 `LD_PRELOAD=libonload.so` 运行。

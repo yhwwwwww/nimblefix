@@ -40,7 +40,7 @@
 - **落地实现**：
   - 在 `DirectInitiator` 与 `SessionDriver` 提供零堆分配、零副作用的 `warmup_stream<Message>()`、`warmup()` 与 `warmup_inbound()` 接口（完整演练 `StreamWriter` 编码、头部/时间戳拼装、SSE2 校验和与入站解析/校验流水线，不推进 `MsgSeqNum`、不写 Journal、不触发套接字发送）。
   - 在 `IoUringBackend` 默认启用 `IORING_REGISTER_FILES`（`io_uring_register_files_sparse` 自动回退兼容）+ `IOSQE_FIXED_FILE` 槽位管理及基于 `user_data` 的异步取消（`IoBackendConfig::uring_register_files = true`）。
-  - 标准非阻塞 POSIX 套接字可直接配合 `LD_PRELOAD=libonload.so` 运行于 Solarflare/AMD OpenOnload；依赖物理网卡的专用 `TCPDirect (zf)` 后端按约留待具备硬件环境后再引入。
+  - 标准非阻塞 POSIX 套接字可直接配合 `LD_PRELOAD=libonload.so` 运行于 Solarflare/AMD OpenOnload；可选原生 **TCPDirect（`zf`）** `IoBackend`（`IoBackendKind::tcpdirect`，`-DNIMBLEFIX_ENABLE_TCPDIRECT=ON` / `--tcpdirect=y`，含 `zft_zc_recv` 零拷贝接收、`zft_send_single` CTPIO 直发、ET-to-LT 就绪追踪与 `zf_waitable_fd_prime` 休眠唤醒）已完成实现与契约验证（待具备物理 Solarflare 网卡后进行实卡端到端实测与压测）。
 - **实测结果**：在 8 MiB 数据缓存 + 256 函数指令缓存/分支预测污染的稀疏到达基准（`chronicle-bench`）中，周期性预热使 FIX 执行窗口硬件 `cache_misses` 下降 **42.2%**，稀疏发单 `p99` 降低 **1.9–3.2×**（`p99.9` 从 **14.8 µs** 降至 **6.1–7.1 µs**，**0 分配**）；单会话 `io_uring` Acceptor RTT 从 **14.00 µs** 降至 **11.72 µs p50**。
 
 ### 3.5 [Done] 对标 Chronicle FIX 口径的高压与长稳基准套件（`chronicle-bench`）

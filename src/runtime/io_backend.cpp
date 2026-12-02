@@ -101,6 +101,9 @@ public:
     }
 
     [[nodiscard]] bool supports_proactor() const noexcept override { return false; }
+    [[nodiscard]] bool may_block() const noexcept override {
+        return idle_strategy_ != IdleStrategy::busy_spin;
+    }
 
     void remove(IoTag& tag) noexcept override {
         if (epoll_fd_ >= 0 && tag.fd >= 0) {
@@ -275,6 +278,9 @@ public:
 
     [[nodiscard]] IoBackendKind kind() const noexcept override { return IoBackendKind::io_uring; }
     [[nodiscard]] bool supports_proactor() const noexcept override { return true; }
+    [[nodiscard]] bool may_block() const noexcept override {
+        return idle_strategy_ != IdleStrategy::busy_spin;
+    }
     [[nodiscard]] std::size_t registered_file_count() const noexcept override { return active_fixed_files_; }
 
     void remove(IoTag& tag) noexcept override {
@@ -638,6 +644,9 @@ Result<std::unique_ptr<IoBackend>> create_io_backend(const IoBackendConfig& conf
 #else
             return Status{ErrorCode::unsupported};
 #endif
+        }
+        case IoBackendKind::tcpdirect: {
+            return create_tcpdirect_backend(config);
         }
         }
         return Status{ErrorCode::invalid_config};

@@ -1063,10 +1063,372 @@ void test_io_uring_registered_fixed_files() {
     }
 }
 
+// Deterministic custom-transport backend (simulating Solarflare/AMD TCPDirect
+// zocket handles completely disjoint from OS fds) to verify Engine/ShardedEngine
+// custom-transport integration without physical Solarflare NIC hardware.
+class MockCustomTransportBackend final : public nf::detail::IoBackend {
+public:
+    explicit MockCustomTransportBackend(std::unique_ptr<nf::detail::IoBackend> inner,
+                                        nf::IdleStrategy idle)
+        : inner_(std::move(inner)), idle_(idle) {}
+
+    [[nodiscard]] nf::IoBackendKind kind() const noexcept override { return nf::IoBackendKind::tcpdirect; }
+    [[nodiscard]] bool supports_proactor() const noexcept override { return false; }
+    [[nodiscard]] bool uses_custom_transport() const noexcept override { return true; }
+    [[nodiscard]] bool may_block() const noexcept override { return idle_ != nf::IdleStrategy::busy_spin; }
+
+    void sync_wake(nf::detail::IoTag& tag, int wake_fd) noexcept override {
+        wake_tag_ = &tag;
+        inner_->sync_readiness(tag, wake_fd, nf::detail::io_event_read);
+    }
+
+    void remove(nf::detail::IoTag& tag) noexcept override {
+        if (&tag == wake_tag_) {
+            inner_->remove(tag);
+            wake_tag_ = nullptr;
+            return;
+        }
+        auto it = handle_tags_.find(&tag);
+        if (it != handle_tags_.end()) {
+            inner_->remove(it->second.inner_tag);
+            handle_tags_.erase(it);
+        }
+        tag.fd = -1;
+        tag.events = 0;
+        tag.poll_armed = false;
+    }
+
+    void sync_readiness(nf::detail::IoTag& tag, int handle, std::uint32_t desired_events) noexcept override {
+        if (handle < kHandleBase || desired_events == 0) {
+            remove(tag);
+            return;
+        }
+        const int os_fd = resolve_os_fd(handle);
+        if (os_fd < 0) {
+            remove(tag);
+            return;
+        }
+        auto& entry = handle_tags_[&tag];
+        entry.outer_tag = &tag;
+        entry.inner_tag.pointer = &tag;
+        inner_->sync_readiness(entry.inner_tag, os_fd, desired_events);
+        tag.fd = handle;
+        tag.events = desired_events;
+        tag.poll_armed = true;
+    }
+
+    [[nodiscard]] nf::Result<int> listen(std::string_view host, std::uint16_t port,
+                                         int backlog, const nf::SocketOptions& options) noexcept override {
+        auto bound = nf::detail::TcpListener::bind(host, port, backlog, options);
+        if (!bound.ok()) return bound.status();
+        const int h = next_handle_++;
+        listeners_.emplace(h, std::move(bound).value());
+        return h;
+    }
+
+    [[nodiscard]] nf::Result<nf::detail::BoundEndpoint> listener_local_endpoint(
+        int listener_handle) const noexcept override {
+        const auto it = listeners_.find(listener_handle);
+        if (it == listeners_.end()) return nf::Status{nf::ErrorCode::invalid_value};
+        return it->second.local_endpoint();
+    }
+
+    [[nodiscard]] nf::Result<int> accept(int listener_handle) noexcept override {
+        auto it = listeners_.find(listener_handle);
+        if (it == listeners_.end()) return nf::Status{nf::ErrorCode::invalid_value};
+        auto accepted = it->second.accept();
+        if (!accepted.ok()) return accepted.status();
+        const int h = next_handle_++;
+        streams_.emplace(h, std::move(accepted).value());
+        return h;
+    }
+
+    void close_listener(int listener_handle) noexcept override {
+        listeners_.erase(listener_handle);
+    }
+
+    [[nodiscard]] nf::Result<int> connect(std::string_view host, std::uint16_t port,
+                                          bool& in_progress, const nf::SocketOptions& options) noexcept override {
+        auto conn = nf::detail::TcpStream::connect(host, port, in_progress, options);
+        if (!conn.ok()) return conn.status();
+        const int h = next_handle_++;
+        streams_.emplace(h, std::move(conn).value());
+        return h;
+    }
+
+    [[nodiscard]] nf::Status finish_connect(int stream_handle) noexcept override {
+        auto it = streams_.find(stream_handle);
+        if (it == streams_.end()) return nf::Status{nf::ErrorCode::invalid_value};
+        return it->second.finish_connect();
+    }
+
+    [[nodiscard]] nf::detail::SocketIoResult read_stream(int stream_handle, std::span<char> output) noexcept override {
+        auto it = streams_.find(stream_handle);
+        if (it == streams_.end()) return {0, false, true, nf::Status{nf::ErrorCode::invalid_value}};
+        return it->second.read(output);
+    }
+
+    [[nodiscard]] nf::detail::SocketIoResult write_stream(int stream_handle, std::span<const char> input) noexcept override {
+        auto it = streams_.find(stream_handle);
+        if (it == streams_.end()) return {0, false, true, nf::Status{nf::ErrorCode::invalid_value}};
+        return it->second.write(input);
+    }
+
+    [[nodiscard]] nf::detail::SocketIoResult write_stream_batch(
+        int stream_handle, std::span<const std::span<const char>> chunks) noexcept override {
+        auto it = streams_.find(stream_handle);
+        if (it == streams_.end()) return {0, false, true, nf::Status{nf::ErrorCode::invalid_value}};
+        return it->second.write_batch(chunks);
+    }
+
+    void close_stream(int stream_handle) noexcept override {
+        streams_.erase(stream_handle);
+    }
+
+    [[nodiscard]] int wait(std::span<nf::detail::IoCompletion> out, std::uint32_t wait_ms) noexcept override {
+        const int n = inner_->wait(out, wait_ms);
+        for (int i = 0; i < n; ++i) {
+            if (out[static_cast<std::size_t>(i)].tag != wake_tag_ &&
+                out[static_cast<std::size_t>(i)].tag != nullptr) {
+                out[static_cast<std::size_t>(i)].tag =
+                    static_cast<nf::detail::IoTag*>(out[static_cast<std::size_t>(i)].tag->pointer);
+            }
+        }
+        return n;
+    }
+
+private:
+    static constexpr int kHandleBase = 1000;
+
+    struct TagEntry {
+        nf::detail::IoTag* outer_tag{};
+        nf::detail::IoTag inner_tag{};
+    };
+
+    [[nodiscard]] int resolve_os_fd(int handle) const noexcept {
+        if (const auto it = streams_.find(handle); it != streams_.end()) return it->second.native_handle();
+        if (const auto it = listeners_.find(handle); it != listeners_.end()) return it->second.native_handle();
+        return -1;
+    }
+
+    std::unique_ptr<nf::detail::IoBackend> inner_;
+    nf::IdleStrategy idle_{nf::IdleStrategy::busy_spin};
+    nf::detail::IoTag* wake_tag_{nullptr};
+    int next_handle_{kHandleBase};
+    std::unordered_map<int, nf::detail::TcpStream> streams_;
+    std::unordered_map<int, nf::detail::TcpListener> listeners_;
+    std::unordered_map<nf::detail::IoTag*, TagEntry> handle_tags_;
+};
+
+nf::Result<std::unique_ptr<nf::detail::IoBackend>> mock_tcpdirect_factory(
+    const nf::IoBackendConfig& config) noexcept {
+    if (config.kind != nf::IoBackendKind::tcpdirect) {
+        nf::detail::set_io_backend_test_factory(nullptr);
+        auto inner = nf::detail::create_io_backend(config);
+        nf::detail::set_io_backend_test_factory(&mock_tcpdirect_factory);
+        return inner;
+    }
+    if (config.tcpdirect_config.interface.empty()) return nf::Status{nf::ErrorCode::invalid_config};
+    nf::detail::set_io_backend_test_factory(nullptr);
+    auto inner = nf::detail::create_io_backend(nf::IoBackendConfig::epoll(config.idle_strategy));
+    nf::detail::set_io_backend_test_factory(&mock_tcpdirect_factory);
+    if (!inner.ok()) return inner.status();
+    return std::unique_ptr<nf::detail::IoBackend>(
+        new (std::nothrow) MockCustomTransportBackend(std::move(inner).value(), config.idle_strategy));
+}
+
+void test_custom_transport_backend_contract() {
+    struct FactoryReset {
+        ~FactoryReset() { nf::detail::set_io_backend_test_factory(nullptr); }
+    } reset_guard;
+    nf::detail::set_io_backend_test_factory(&mock_tcpdirect_factory);
+
+    // 1. Config validation: empty interface rejected; TLS rejected; cross-shard acceptor handoff rejected.
+    {
+        TempDir dir;
+        nf::EngineConfig bad_cfg{};
+        bad_cfg.storage.directory = dir.path;
+        bad_cfg.io_backend = nf::IoBackendConfig::tcpdirect("");
+        const auto bad = nf::Engine<fix::Schema, nf::Inline>::create(bad_cfg);
+        CHECK(!bad.ok() && bad.status().code == nf::ErrorCode::invalid_config);
+
+        nf::EngineConfig ok_cfg{};
+        ok_cfg.storage.directory = dir.path;
+        ok_cfg.io_backend = nf::IoBackendConfig::tcpdirect("eth0", nf::IdleStrategy::sleep, nf::TcpDirectCtpioMode::ct);
+        CHECK(ok_cfg.io_backend.kind == nf::IoBackendKind::tcpdirect);
+        CHECK(ok_cfg.io_backend.tcpdirect_config.interface == "eth0");
+        CHECK(ok_cfg.io_backend.tcpdirect_config.ctpio_mode == nf::TcpDirectCtpioMode::ct);
+        auto eng = nf::Engine<fix::Schema, nf::Inline>::create(ok_cfg);
+        CHECK(eng.ok());
+        if (eng.ok()) {
+            nf::ListenerConfig tls_l{};
+            tls_l.name = "tls-l";
+            tls_l.endpoint = {"127.0.0.1", 0};
+            tls_l.tls.enabled = true;
+            CHECK(eng.value().add_listener(tls_l).status().code == nf::ErrorCode::unsupported);
+
+            nf::InitiatorConfig tls_i{};
+            tls_i.name = "tls-i";
+            tls_i.sender_comp_id = "BUY";
+            tls_i.target_comp_id = "SELL";
+            tls_i.endpoint = {"127.0.0.1", 9001};
+            tls_i.tls.enabled = true;
+            CHECK(eng.value().add_initiator(tls_i).status().code == nf::ErrorCode::unsupported);
+        }
+
+        // Cross-shard acceptor handoff must fail cleanly with ErrorCode::unsupported.
+        nf::ShardedEngineConfig scfg{};
+        scfg.shard_count = 2;
+        scfg.base = ok_cfg;
+        auto sharded = nf::ShardedEngine<fix::Schema, nf::Inline>::create(scfg);
+        CHECK(sharded.ok());
+        if (sharded.ok()) {
+            CHECK(sharded.value().add_listener({"main", {"127.0.0.1", 0}}).ok());
+            // Shard 0 acceptor succeeds; Shard 1 acceptor requires cross-shard handoff -> unsupported.
+            CHECK(sharded.value().add_acceptor({"acc-0", "main", "SELL", "BUY-0"}, 0).ok());
+            CHECK(sharded.value().add_acceptor({"acc-1", "main", "SELL", "BUY-1"}, 1).status().code ==
+                  nf::ErrorCode::unsupported);
+        }
+    }
+
+    // 2. End-to-end FIX roundtrip over custom-transport backend (Inline + Queued + busy_spin & sleep).
+    auto run_custom_roundtrip = [](auto policy_tag, nf::IdleStrategy idle, const char* label) {
+        using Policy = decltype(policy_tag);
+        TempDir dir_acc;
+        TempDir dir_ini;
+
+        nf::EngineConfig acc_cfg{};
+        acc_cfg.storage.directory = dir_acc.path;
+        acc_cfg.storage.journal_capacity_bytes = 2U * 1024U * 1024U;
+        acc_cfg.storage.segment_bytes = 256U * 1024U;
+        acc_cfg.storage.journal_max_records = 4096;
+        acc_cfg.io_backend = nf::IoBackendConfig::tcpdirect("ens1f0", idle, nf::TcpDirectCtpioMode::ct);
+
+        auto acc_res = nf::Engine<fix::Schema, Policy>::create(acc_cfg);
+        CHECK(acc_res.ok());
+        if (!acc_res.ok()) return;
+        auto acceptor = std::move(acc_res).value();
+        CHECK(acceptor.add_listener({"main", {"127.0.0.1", 0}}).ok());
+        CHECK(acceptor.add_acceptor({"acc-0", "main", "SELL", "BUY-0"}).ok());
+        CHECK(acceptor.add_acceptor({"acc-1", "main", "SELL", "BUY-1"}).ok());
+
+        std::atomic<int> acc_received{0};
+        CHECK(acceptor.template on<fix::NewOrderSingle>(
+            [&](nf::SessionContext& ctx, const fix::NewOrderSingleView& req) -> nf::Status {
+                acc_received.fetch_add(1, std::memory_order_relaxed);
+                return ctx.send_stream<fix::ExecutionReport>([&](auto& w) {
+                    w.order_id("TD-1").exec_id("TD-EX-1").cl_ord_id(req.cl_ord_id().value())
+                     .exec_type('0').ord_status('0').symbol(req.symbol().value()).side(req.side().value())
+                     .leaves_qty(nf::Decimal{100, 0}).cum_qty(nf::Decimal{0, 0}).avg_px(nf::Decimal{0, 0});
+                }).status();
+            }).ok());
+
+        std::thread acc_thread([&] { (void)acceptor.run(); });
+        const std::uint16_t port = wait_listener_port(acceptor, "main");
+        CHECK(port != 0);
+        if (port == 0) {
+            acceptor.request_stop();
+            acc_thread.join();
+            return;
+        }
+
+        // Test multi-shard ShardedEngine Initiators (each shard owns its own custom-transport stack!).
+        nf::ShardedEngineConfig ini_scfg{};
+        ini_scfg.shard_count = 2;
+        ini_scfg.base = acc_cfg;
+        ini_scfg.base.storage.directory = dir_ini.path;
+        auto ini_res = nf::ShardedEngine<fix::Schema, Policy>::create(ini_scfg);
+        CHECK(ini_res.ok());
+        if (!ini_res.ok()) {
+            acceptor.request_stop();
+            acc_thread.join();
+            return;
+        }
+        auto initiator = std::move(ini_res).value();
+        auto h0 = initiator.add_initiator({"ini-0", "BUY-0", "SELL", {"127.0.0.1", port}}, 0);
+        auto h1 = initiator.add_initiator({"ini-1", "BUY-1", "SELL", {"127.0.0.1", port}}, 1);
+        CHECK(h0.ok() && h1.ok());
+
+        std::atomic<int> ini_received{0};
+        CHECK(initiator.template on<fix::ExecutionReport>(
+            [&](nf::SessionContext&, const fix::ExecutionReportView&) -> nf::Status {
+                ini_received.fetch_add(1, std::memory_order_relaxed);
+                return nf::Status::success();
+            }).ok());
+
+        std::thread ini_thread([&] { (void)initiator.run(); });
+
+        const auto active_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (std::chrono::steady_clock::now() < active_deadline) {
+            const auto s0 = initiator.snapshot("ini-0");
+            const auto s1 = initiator.snapshot("ini-1");
+            if (s0.ok() && s0.value().state == nf::SessionState::active &&
+                s1.ok() && s1.value().state == nf::SessionState::active) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        CHECK(initiator.snapshot("ini-0").ok() && initiator.snapshot("ini-0").value().state == nf::SessionState::active);
+        CHECK(initiator.snapshot("ini-1").ok() && initiator.snapshot("ini-1").value().state == nf::SessionState::active);
+
+        constexpr int kOrders = 20;
+        for (int s = 0; s < 2; ++s) {
+            auto sender = (s == 0 ? h0 : h1).value().template sender<fix::Schema>();
+            for (int i = 0; i < kOrders; ++i) {
+                const auto cl_id = "TD-" + std::to_string(s) + "-" + std::to_string(i);
+                CHECK(sender.template send_stream<fix::NewOrderSingle>([&](auto& w) {
+                    w.cl_ord_id(cl_id).symbol("AAPL").side('1')
+                     .transact_time("20261202-14:00:00.000")
+                     .order_qty(nf::Decimal{100, 0}).ord_type('1');
+                }).ok());
+            }
+        }
+
+        const auto done_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (ini_received.load(std::memory_order_relaxed) < 2 * kOrders &&
+               std::chrono::steady_clock::now() < done_deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        CHECK(acc_received.load() == 2 * kOrders);
+        CHECK(ini_received.load() == 2 * kOrders);
+
+        initiator.request_stop();
+        ini_thread.join();
+        acceptor.request_stop();
+        acc_thread.join();
+
+        if (g_failures == 0) {
+            std::cout << "[PASS] custom-transport (tcpdirect) " << label << "\n";
+        }
+    };
+
+    run_custom_roundtrip(nf::Inline{}, nf::IdleStrategy::sleep, "Inline + sleep + 2-shard initiators");
+    run_custom_roundtrip(nf::Inline{}, nf::IdleStrategy::busy_spin, "Inline + busy_spin + 2-shard initiators");
+    run_custom_roundtrip(nf::Queued{}, nf::IdleStrategy::sleep, "Queued + sleep + 2-shard initiators");
+}
+
+void test_tcpdirect_unavailable_contract() {
+    const auto cfg = nf::IoBackendConfig::tcpdirect("ens1f0");
+    CHECK(cfg.kind == nf::IoBackendKind::tcpdirect);
+    CHECK(cfg.idle_strategy == nf::IdleStrategy::busy_spin);
+    CHECK(cfg.tcpdirect_config.interface == "ens1f0");
+    CHECK(!cfg.tcpdirect_config.tcp_delayed_ack);
+    if (!nf::tcpdirect_available()) {
+        TempDir dir;
+        nf::EngineConfig ecfg{};
+        ecfg.storage.directory = dir.path;
+        ecfg.io_backend = cfg;
+        const auto res = nf::Engine<fix::Schema, nf::Inline>::create(ecfg);
+        CHECK(!res.ok() && (res.status().code == nf::ErrorCode::unsupported ||
+                            res.status().code == nf::ErrorCode::io_error));
+        std::cout << "[PASS] tcpdirect unavailable contract\n";
+    }
+}
+
 } // namespace
 
 int main() {
     test_proactor_send_commit_contract();
+    test_custom_transport_backend_contract();
+    test_tcpdirect_unavailable_contract();
     run_backend_roundtrip<nf::Inline>(nf::IoBackendKind::epoll, 2, 25, "epoll Inline");
     run_backend_roundtrip<nf::Queued>(nf::IoBackendKind::epoll, 2, 25, "epoll Queued");
     run_backend_roundtrip<nf::Inline>(nf::IoBackendKind::busy_poll, 2, 25, "busy_poll Inline");

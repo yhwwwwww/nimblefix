@@ -251,7 +251,7 @@ namespace fix = nimblefix::fix44;
 int main() {
     nf::EngineConfig cfg{};
     cfg.storage.directory = "./state/gateway";
-    cfg.io_backend = nf::IoBackendConfig::epoll();                // ::epoll() | ::busy_poll() | ::io_uring()
+    cfg.io_backend = nf::IoBackendConfig::epoll();                // ::epoll() | ::busy_poll() | ::io_uring() | ::tcpdirect("ens1f0")
     cfg.io_backend.idle_strategy = nf::IdleStrategy::sleep;       // sleep | busy_spin | hybrid_backoff
     // For Queued policy:
     // cfg.queued.worker_threads = 4;
@@ -675,3 +675,36 @@ leg50.settings.use_schema<nf::fix50sp2::Schema>();
   ```
 - **EOD/BOD Schedule Sequence Reset**: Set `settings.allow_sequence_reset = true`, `settings.schedule.enabled = true`, and `settings.schedule.reset_on_schedule_boundary = true` to automatically advance a sequence epoch at the configured UTC session window boundary.
 - **Low-Latency `SocketOptions`**: Set `socket_options` on `DirectInitiatorConfig`, `InitiatorConfig`, `ListenerConfig`, or `DirectTlsTransport::set_socket_options(sock_opts)` to configure numeric `local_bind_ip` / `local_bind_port`, `tcp_quickack = true` (re-armed after reads on Linux), `so_busy_poll_us`, and `send_buffer_bytes` / `recv_buffer_bytes`.
+
+### 7.4 Solarflare / AMD TCPDirect (`zf`) Kernel-Bypass Backend
+
+Build with `-DNIMBLEFIX_ENABLE_TCPDIRECT=ON` (optionally `-DNIMBLEFIX_TCPDIRECT_DIR=/opt/onload`) in CMake, or `xmake f --tcpdirect=y` (optionally `--tcpdirect_dir=/opt/onload`), linking system `libonload_zf`:
+
+```cpp
+nf::EngineConfig cfg{};
+cfg.storage.directory = "./state/gateway";
+cfg.cpu_core = 2; // Pin reactor thread to an isolated core on the NIC's NUMA node
+cfg.io_backend = nf::IoBackendConfig::tcpdirect(
+    "ens1f0", nf::IdleStrategy::busy_spin, nf::TcpDirectCtpioMode::ct);
+cfg.io_backend.tcpdirect_config.rx_ring_max = 1024;
+cfg.io_backend.tcpdirect_config.tx_ring_max = 1024;
+```
+
+In `nimblefix` CLI TOML configuration:
+
+```toml
+[engine]
+io_backend = "tcpdirect"
+idle_strategy = "busy_spin"
+cpu_core = 2
+
+[engine.tcpdirect]
+interface = "ens1f0"
+ctpio_mode = "ct" # default | ct | sf | sf-np | no
+tcp_delayed_ack = false
+```
+
+Notes and scope boundaries:
+- **Plaintext IPv4 only**: TCPDirect zockets are user-space IPv4 streams without kernel file descriptors; IPv6 endpoints and OpenSSL fd-based TLS return `ErrorCode::unsupported`.
+- **Single-stack ownership**: In `ShardedEngine`, each shard allocates its own `zf_stack` (multi-shard Initiators work independently across shards; cross-shard Acceptor handoff is rejected with `ErrorCode::unsupported` because a `zft` zocket cannot migrate between stacks).
+- **OpenOnload alternative**: Standard POSIX backends (`epoll` / `busy_poll`) and `DirectInitiator` remain transparently compatible with `LD_PRELOAD=libonload.so` without recompilation.

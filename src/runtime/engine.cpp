@@ -1455,9 +1455,152 @@ struct EngineRuntime::Impl {
         return t;
     }
 
+    // RAII wrapper unifying kernel POSIX TcpStream and custom-transport IoBackend streams
+    // (such as Solarflare/AMD TCPDirect zockets) with zero overhead on the POSIX path.
+    class ManagedStream {
+    public:
+        ManagedStream() noexcept = default;
+        explicit ManagedStream(TcpStream stream) noexcept : posix_(std::move(stream)) {}
+        ManagedStream(IoBackend* backend, int handle) noexcept
+            : backend_(backend), handle_(handle) {}
+        ManagedStream(const ManagedStream&) = delete;
+        ManagedStream& operator=(const ManagedStream&) = delete;
+        ManagedStream(ManagedStream&& other) noexcept
+            : posix_(std::move(other.posix_)),
+              backend_(std::exchange(other.backend_, nullptr)),
+              handle_(std::exchange(other.handle_, -1)) {}
+        ManagedStream& operator=(ManagedStream&& other) noexcept {
+            if (this == &other) return *this;
+            close();
+            posix_ = std::move(other.posix_);
+            backend_ = std::exchange(other.backend_, nullptr);
+            handle_ = std::exchange(other.handle_, -1);
+            return *this;
+        }
+        ~ManagedStream() { close(); }
+
+        [[nodiscard]] bool valid() const noexcept {
+            return backend_ != nullptr ? (handle_ >= 0) : posix_.valid();
+        }
+        [[nodiscard]] int native_handle() const noexcept {
+            return backend_ != nullptr ? handle_ : posix_.native_handle();
+        }
+        [[nodiscard]] SocketIoResult read(std::span<char> output) noexcept {
+            return backend_ != nullptr ? backend_->read_stream(handle_, output)
+                                       : posix_.read(output);
+        }
+        [[nodiscard]] SocketIoResult write(std::span<const char> input) noexcept {
+            return backend_ != nullptr ? backend_->write_stream(handle_, input)
+                                       : posix_.write(input);
+        }
+        [[nodiscard]] SocketIoResult write_batch(std::span<const std::span<const char>> chunks) noexcept {
+            return backend_ != nullptr ? backend_->write_stream_batch(handle_, chunks)
+                                       : posix_.write_batch(chunks);
+        }
+        [[nodiscard]] Status finish_connect() noexcept {
+            return backend_ != nullptr ? backend_->finish_connect(handle_)
+                                       : posix_.finish_connect();
+        }
+        void rearm_quickack() const noexcept {
+            if (backend_ == nullptr) posix_.rearm_quickack();
+        }
+        void close() noexcept {
+            if (backend_ != nullptr) {
+                if (handle_ >= 0) {
+                    backend_->close_stream(handle_);
+                    handle_ = -1;
+                }
+                backend_ = nullptr;
+            } else {
+                posix_.close();
+            }
+        }
+
+    private:
+        TcpStream posix_{};
+        IoBackend* backend_{nullptr};
+        int handle_{-1};
+    };
+
+    class ManagedListener {
+    public:
+        ManagedListener() noexcept = default;
+        explicit ManagedListener(TcpListener listener) noexcept : posix_(std::move(listener)) {}
+        ManagedListener(IoBackend* backend, int handle) noexcept
+            : backend_(backend), handle_(handle) {}
+        ManagedListener(const ManagedListener&) = delete;
+        ManagedListener& operator=(const ManagedListener&) = delete;
+        ManagedListener(ManagedListener&& other) noexcept
+            : posix_(std::move(other.posix_)),
+              backend_(std::exchange(other.backend_, nullptr)),
+              handle_(std::exchange(other.handle_, -1)) {}
+        ManagedListener& operator=(ManagedListener&& other) noexcept {
+            if (this == &other) return *this;
+            close();
+            posix_ = std::move(other.posix_);
+            backend_ = std::exchange(other.backend_, nullptr);
+            handle_ = std::exchange(other.handle_, -1);
+            return *this;
+        }
+        ~ManagedListener() { close(); }
+
+        [[nodiscard]] static Result<ManagedListener> bind(IoBackend* backend,
+                                                          std::string_view host,
+                                                          std::uint16_t port,
+                                                          int backlog,
+                                                          const SocketOptions& options) noexcept {
+            if (backend != nullptr && backend->uses_custom_transport()) {
+                auto created = backend->listen(host, port, backlog, options);
+                if (!created.ok()) return created.status();
+                return ManagedListener{backend, created.value()};
+            }
+            auto bound = TcpListener::bind(host, port, backlog, options);
+            if (!bound.ok()) return bound.status();
+            return ManagedListener{std::move(bound).value()};
+        }
+
+        [[nodiscard]] Result<ManagedStream> accept() noexcept {
+            if (backend_ != nullptr) {
+                auto accepted = backend_->accept(handle_);
+                if (!accepted.ok()) return accepted.status();
+                return ManagedStream{backend_, accepted.value()};
+            }
+            auto accepted = posix_.accept();
+            if (!accepted.ok()) return accepted.status();
+            return ManagedStream{std::move(accepted).value()};
+        }
+
+        [[nodiscard]] Result<BoundEndpoint> local_endpoint() const noexcept {
+            return backend_ != nullptr ? backend_->listener_local_endpoint(handle_)
+                                       : posix_.local_endpoint();
+        }
+        [[nodiscard]] int native_handle() const noexcept {
+            return backend_ != nullptr ? handle_ : posix_.native_handle();
+        }
+        [[nodiscard]] bool valid() const noexcept {
+            return backend_ != nullptr ? (handle_ >= 0) : posix_.valid();
+        }
+        void close() noexcept {
+            if (backend_ != nullptr) {
+                if (handle_ >= 0) {
+                    backend_->close_listener(handle_);
+                    handle_ = -1;
+                }
+                backend_ = nullptr;
+            } else {
+                posix_.close();
+            }
+        }
+
+    private:
+        TcpListener posix_{};
+        IoBackend* backend_{nullptr};
+        int handle_{-1};
+    };
+
     struct Listener {
         ListenerConfig config;
-        std::optional<TcpListener> socket;
+        std::optional<ManagedListener> socket;
         TcpEndpoint published;
         TlsContext tls_context;
         std::uint64_t accept_backoff_until{};
@@ -1477,7 +1620,7 @@ struct EngineRuntime::Impl {
 
     struct HandoffItem {
         std::string listener_name;
-        TcpStream stream;
+        ManagedStream stream;
         std::optional<TlsStream> tls;
         std::string receive_buffer;
     };
@@ -1546,7 +1689,7 @@ struct EngineRuntime::Impl {
         bool reached_active{};
         std::size_t acceptor_index{no_index};
         Connection connection{Connection::disconnected};
-        TcpStream stream;
+        ManagedStream stream;
         std::optional<SessionDriver> driver;
         std::string receive_buffer;
         std::size_t receive_head{};
@@ -1603,7 +1746,7 @@ struct EngineRuntime::Impl {
     struct Pending {
         bool closed{};
         std::size_t listener_index{no_index};
-        TcpStream stream;
+        ManagedStream stream;
         std::optional<TlsStream> tls;
         bool handshaking{};
         std::string receive_buffer;
@@ -1657,7 +1800,7 @@ struct EngineRuntime::Impl {
                 throw;
             }
             wake_tag = make_tag(TargetKind::wake);
-            io_sync(wake_tag, wake_fd, io_event_read);
+            io_sync_wake(wake_tag, wake_fd);
         } else {
             io_backend.reset();
         }
@@ -1704,6 +1847,10 @@ struct EngineRuntime::Impl {
 
     void io_sync(IoTag& tag, int fd, std::uint32_t desired) noexcept {
         if (io_backend) io_backend->sync_readiness(tag, fd, desired);
+    }
+
+    void io_sync_wake(IoTag& tag, int fd) noexcept {
+        if (io_backend) io_backend->sync_wake(tag, fd);
     }
 
     void cancel_peer_proactor(Peer& peer) noexcept {
@@ -1756,6 +1903,11 @@ struct EngineRuntime::Impl {
         for (auto& listener : listeners) {
             io_remove(listener.io_tag);
             if (listener.socket) listener.socket->close();
+        }
+        {
+            std::lock_guard lock(handoff_mutex);
+            incoming_handoffs.clear();
+            has_pending_handoffs.store(false, std::memory_order_release);
         }
         io_remove(wake_tag);
     }
@@ -2982,7 +3134,7 @@ struct EngineRuntime::Impl {
                 if (!context.ok()) return context.status();
                 listener.tls_context = std::move(context).value();
             }
-            auto bound = TcpListener::bind(listener.config.endpoint.host,
+            auto bound = ManagedListener::bind(io_backend.get(), listener.config.endpoint.host,
                 listener.config.endpoint.port, static_cast<int>(listener.config.backlog),
                 listener.config.socket_options);
             if (!bound.ok()) return bound.status();
@@ -3070,8 +3222,24 @@ struct EngineRuntime::Impl {
                     peer.failover.current_index(), std::memory_order_release);
             }
             bool in_progress = false;
-            auto connected = TcpStream::connect(peer.endpoint.host, peer.endpoint.port,
-                in_progress, peer.socket_options);
+            Result<ManagedStream> connected = Status{ErrorCode::io_error};
+            if (io_backend && io_backend->uses_custom_transport()) {
+                auto custom = io_backend->connect(peer.endpoint.host, peer.endpoint.port,
+                    in_progress, peer.socket_options);
+                if (custom.ok()) {
+                    connected = ManagedStream{io_backend.get(), custom.value()};
+                } else {
+                    connected = custom.status();
+                }
+            } else {
+                auto posix = TcpStream::connect(peer.endpoint.host, peer.endpoint.port,
+                    in_progress, peer.socket_options);
+                if (posix.ok()) {
+                    connected = ManagedStream{std::move(posix).value()};
+                } else {
+                    connected = posix.status();
+                }
+            }
             if (connected.ok()) {
                 peer.clear_receive();
                 peer.stream = std::move(connected).value();
@@ -4595,7 +4763,7 @@ struct EngineRuntime::Impl {
 
             // Synchronize I/O backend registrations and arm Proactor async RECV/SEND ops.
             const bool proactor = io_backend && io_backend->supports_proactor();
-            io_sync(wake_tag, wake_fd, io_event_read);
+            io_sync_wake(wake_tag, wake_fd);
             for (auto& listener : listeners) {
                 listener.io_tag.pointer = &listener;
                 const bool can_accept = listener.socket && listener.socket->valid() &&
@@ -4653,7 +4821,7 @@ struct EngineRuntime::Impl {
             auto wait_ms = buffered_work || deadline <= now ? 0U : static_cast<unsigned>(
                 std::min<std::uint64_t>(deadline - now, maximum_wait_ms));
             const bool may_block = wait_ms > 0 && io_backend &&
-                io_backend->kind() != IoBackendKind::busy_poll;
+                io_backend->may_block();
             if (may_block && wake_control) {
                 wake_control->set_sleeping(true);
                 bool woke_early = wake_control->consume_wake_pending() ||
@@ -4743,6 +4911,7 @@ struct EngineRuntime::Impl {
                 if (peer->connection == Connection::connecting &&
                     (events & (io_event_write | io_event_error | io_event_hup))) {
                     const auto completed = peer->stream.finish_connect();
+                    if (completed.code == ErrorCode::need_more) continue;
                     if (!completed.ok()) {
                         drop_peer(*peer, completed, now, true);
                         continue;
@@ -4949,6 +5118,8 @@ Result<SessionHandle> EngineRuntime::add_initiator(InitiatorConfig config) noexc
     if (!config.socket_options.local_bind_ip.empty() &&
         !is_numeric_host(config.socket_options.local_bind_ip, true))
         return Status{ErrorCode::invalid_config};
+    if (config.tls.enabled && impl_->io_backend && impl_->io_backend->uses_custom_transport())
+        return Status{ErrorCode::unsupported};
     if (config.endpoints.empty()) {
         if (!is_numeric_host(config.endpoint.host) || config.endpoint.port == 0)
             return Status{ErrorCode::invalid_config};
@@ -4990,6 +5161,8 @@ Result<ListenerHandle> EngineRuntime::add_listener(ListenerConfig config) noexce
         config.backlog == 0 || config.backlog > static_cast<std::size_t>(std::numeric_limits<int>::max()) ||
         impl_->listeners.size() >= impl_->config.max_sessions)
         return Status{ErrorCode::invalid_config};
+    if (config.tls.enabled && impl_->io_backend && impl_->io_backend->uses_custom_transport())
+        return Status{ErrorCode::unsupported};
     for (const auto& listener : impl_->listeners)
         if (listener.config.name == config.name) return Status{ErrorCode::invalid_config};
     try {
@@ -5009,6 +5182,8 @@ Result<ListenerHandle> EngineRuntime::add_handoff_listener(ListenerConfig config
         config.backlog == 0 || config.backlog > static_cast<std::size_t>(std::numeric_limits<int>::max()) ||
         impl_->listeners.size() >= impl_->config.max_sessions)
         return Status{ErrorCode::invalid_config};
+    if (config.tls.enabled && impl_->io_backend && impl_->io_backend->uses_custom_transport())
+        return Status{ErrorCode::unsupported};
     for (const auto& listener : impl_->listeners)
         if (listener.config.name == config.name) return Status{ErrorCode::invalid_config};
     try {
@@ -5026,6 +5201,8 @@ Status EngineRuntime::register_remote_acceptor_route(std::string_view listener_n
     EngineRuntime* target_shard, bool verify_checksum, WireHints route_wire_hints) noexcept {
     if (!impl_ || impl_->has_run.load(std::memory_order_acquire) || target_shard == nullptr)
         return Status{ErrorCode::invalid_config};
+    if (impl_->io_backend && impl_->io_backend->uses_custom_transport())
+        return Status{ErrorCode::unsupported};
     std::size_t listener_idx = no_index;
     for (std::size_t i = 0; i < impl_->listeners.size(); ++i) {
         if (impl_->listeners[i].config.name == listener_name) {
