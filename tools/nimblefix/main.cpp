@@ -1104,6 +1104,10 @@ std::string canonical_settings(const nf::SessionSettings& s) {
            (s.verify_checksum ? "1" : "0") + "|" +
            std::to_string(static_cast<unsigned>(s.unexpected_field_policy)) + "|";
     push(s.schema != nullptr ? s.schema->fingerprint : std::string_view{"none"});
+    out += "WH:" + std::to_string(s.schema_wire_hints.length_data_pairs.size()) + "#";
+    for (const auto& pair : s.schema_wire_hints.length_data_pairs) {
+        out += std::to_string(pair.length_tag) + ":" + std::to_string(pair.data_tag) + ";";
+    }
     return out;
 }
 
@@ -1148,14 +1152,31 @@ std::string canonical_engine_and_listeners(const nf::ConfigDocument& doc) {
            std::to_string(e.write_stall_ms) + "," + std::to_string(e.logout_timeout_ms) + "," +
            std::to_string(e.max_pending_age_ms) + "," + std::to_string(e.max_frame_bytes) + "," +
            std::to_string(e.max_sessions) + "," + std::to_string(e.max_pending_connections) + "," +
+           std::to_string(e.max_pending_messages) + "," + std::to_string(e.max_pending_bytes) + "," +
+           std::to_string(e.max_pending_inbound_messages) + "," + std::to_string(e.max_pending_inbound_bytes) + "," +
+           std::to_string(e.max_pending_sender_messages) + "," + std::to_string(e.max_pending_sender_bytes) + "," +
+           std::to_string(e.sender_receipt_capacity) + "," + std::to_string(e.max_producer_lanes_per_session) + "," +
+           std::to_string(e.diagnostic_capacity) + "," +
            std::to_string(e.cpu_core) + "," + e.telemetry_path.string() + "," +
-           (e.telemetry_stage_probes ? "1" : "0") + "," +
-           std::to_string(static_cast<unsigned>(e.io_backend.kind)) + "," +
+           (e.telemetry_stage_probes ? "1" : "0");
+    out += "|Q:" + std::to_string(e.queued.worker_threads) + "," +
+           std::to_string(e.queued.max_pending_callbacks) + "," +
+           std::to_string(e.queued.max_pending_callback_bytes) + "," +
+           std::to_string(static_cast<unsigned>(e.queued.delivery_strategy));
+    const auto& td = e.io_backend.tcpdirect_config;
+    out += "|IO:" + std::to_string(static_cast<unsigned>(e.io_backend.kind)) + "," +
            std::to_string(static_cast<unsigned>(e.io_backend.idle_strategy)) + "," +
-           e.io_backend.tcpdirect_config.interface;
+           std::to_string(e.io_backend.idle_spin_iterations) + "," +
+           std::to_string(e.io_backend.idle_yield_iterations) + "," +
+           td.interface + "," + std::to_string(static_cast<unsigned>(td.ctpio_mode)) + "," +
+           std::to_string(td.rx_ring_max) + "," + std::to_string(td.tx_ring_max) + "," +
+           std::to_string(td.max_tcp_endpoints) + "," + std::to_string(td.alt_count) + "," +
+           std::to_string(td.reactor_spin_count) + "," + (td.tcp_delayed_ack ? "1" : "0") + "," +
+           (td.rx_timestamping ? "1" : "0") + "," + (td.tx_timestamping ? "1" : "0");
     std::map<std::string, std::string> lmap;
     for (const auto& l : doc.listeners) {
         std::string ls = l.endpoint.host + ":" + std::to_string(l.endpoint.port) + "|" +
+                         std::to_string(l.backlog) + "|" +
                          canonical_tls(l.tls) + "|" + canonical_sock(l.socket_options) + "|" +
                          std::to_string(l.accept_filter.max_connections_per_sec) + "," +
                          std::to_string(l.accept_filter.burst_size) + "," +
@@ -1230,9 +1251,21 @@ int run_engine_instance(EngineInstance &engine, const nf::ConfigDocument &config
     const auto start = std::chrono::steady_clock::now();
     std::set<std::string> published_listeners;
     std::map<std::string, nf::SessionState> displayed_states;
-    std::map<std::string, std::string> live_session_sigs;
-    for (const auto& s : configuration.initiators) live_session_sigs[s.name] = canonical_initiator(s);
-    for (const auto& s : configuration.acceptors) live_session_sigs[s.name] = canonical_acceptor(s);
+    struct LiveSessionEntry {
+        std::string sig;
+        std::optional<nf::InitiatorConfig> initiator;
+        std::optional<nf::AcceptorConfig> acceptor;
+    };
+    std::map<std::string, LiveSessionEntry> live_sessions;
+    for (const auto& s : configuration.initiators)
+        live_sessions[s.name] = LiveSessionEntry{canonical_initiator(s), s, std::nullopt};
+    for (const auto& s : configuration.acceptors)
+        live_sessions[s.name] = LiveSessionEntry{canonical_acceptor(s), std::nullopt, s};
+    const auto restore_live_session = [&](const LiveSessionEntry& old_entry) noexcept -> nf::Status {
+        if (old_entry.initiator) return engine.add_initiator(*old_entry.initiator).status();
+        if (old_entry.acceptor) return engine.add_acceptor(*old_entry.acceptor).status();
+        return nf::Status{nf::ErrorCode::invalid_config};
+    };
     const std::string active_engine_listener_sig = canonical_engine_and_listeners(configuration);
     std::vector<ApplicationSchema> reloaded_schemas;
 
@@ -1281,7 +1314,7 @@ int run_engine_instance(EngineInstance &engine, const nf::ConfigDocument &config
                 "disconnected", "awaiting_logon", "active", "logout_pending", "closed", "failed"};
             std::string out = "{\"ok\":true,\"sessions\":[";
             bool first = true;
-            for (const auto& [name, _sig] : live_session_sigs) {
+            for (const auto& [name, _entry] : live_sessions) {
                 const auto snap_res = engine.snapshot(name);
                 if (!snap_res.ok()) continue;
                 const auto& s = snap_res.value();
@@ -1355,7 +1388,7 @@ int run_engine_instance(EngineInstance &engine, const nf::ConfigDocument &config
                 return status_json({nf::ErrorCode::invalid_value}, "missing session name");
             const auto st = engine.remove_session(parts[1]);
             if (st.ok()) {
-                live_session_sigs.erase(std::string{parts[1]});
+                live_sessions.erase(std::string{parts[1]});
                 displayed_states.erase(std::string{parts[1]});
             }
             return status_json(st, parts[1]);
@@ -1401,13 +1434,13 @@ int run_engine_instance(EngineInstance &engine, const nf::ConfigDocument &config
             std::size_t unchanged = 0;
 
             std::vector<std::string> to_remove;
-            for (const auto& [existing, _sig] : live_session_sigs) {
+            for (const auto& [existing, _entry] : live_sessions) {
                 if (!desired.contains(existing)) to_remove.push_back(existing);
             }
             for (const auto& name : to_remove) {
                 const auto st = engine.remove_session(name);
                 if (st.ok()) {
-                    live_session_sigs.erase(name);
+                    live_sessions.erase(name);
                     displayed_states.erase(name);
                     removed.push_back(name);
                 } else {
@@ -1416,30 +1449,40 @@ int run_engine_instance(EngineInstance &engine, const nf::ConfigDocument &config
             }
             for (const auto& init_cfg : doc.initiators) {
                 const std::string new_sig = canonical_initiator(init_cfg);
-                if (const auto it = live_session_sigs.find(init_cfg.name); it != live_session_sigs.end()) {
-                    if (it->second == new_sig) {
+                if (const auto it = live_sessions.find(init_cfg.name); it != live_sessions.end()) {
+                    if (it->second.sig == new_sig) {
                         ++unchanged;
                         continue;
                     }
+                    const LiveSessionEntry old_entry = it->second;
                     const auto rm_st = engine.remove_session(init_cfg.name);
                     if (!rm_st.ok()) {
                         err_msgs.push_back("update(remove) " + init_cfg.name + ": " + std::string{rm_st.message()});
                         continue;
                     }
-                    live_session_sigs.erase(it);
+                    live_sessions.erase(it);
                     displayed_states.erase(init_cfg.name);
                     const auto add_st = engine.add_initiator(init_cfg);
                     if (add_st.ok()) {
-                        live_session_sigs[init_cfg.name] = new_sig;
+                        live_sessions[init_cfg.name] = LiveSessionEntry{new_sig, init_cfg, std::nullopt};
                         updated.push_back(init_cfg.name);
                     } else {
-                        err_msgs.push_back("update(add) " + init_cfg.name + ": " + std::string{add_st.status().message()});
+                        const auto rb_st = restore_live_session(old_entry);
+                        if (rb_st.ok()) {
+                            live_sessions[init_cfg.name] = old_entry;
+                            err_msgs.push_back("update(add, rolled back) " + init_cfg.name + ": " +
+                                               std::string{add_st.status().message()});
+                        } else {
+                            err_msgs.push_back("update(add) " + init_cfg.name + ": " +
+                                               std::string{add_st.status().message()} +
+                                               "; rollback failed: " + std::string{rb_st.message()});
+                        }
                     }
                     continue;
                 }
                 const auto st = engine.add_initiator(init_cfg);
                 if (st.ok()) {
-                    live_session_sigs[init_cfg.name] = new_sig;
+                    live_sessions[init_cfg.name] = LiveSessionEntry{new_sig, init_cfg, std::nullopt};
                     added.push_back(init_cfg.name);
                 } else {
                     err_msgs.push_back("add " + init_cfg.name + ": " + std::string{st.status().message()});
@@ -1447,30 +1490,40 @@ int run_engine_instance(EngineInstance &engine, const nf::ConfigDocument &config
             }
             for (const auto& acc_cfg : doc.acceptors) {
                 const std::string new_sig = canonical_acceptor(acc_cfg);
-                if (const auto it = live_session_sigs.find(acc_cfg.name); it != live_session_sigs.end()) {
-                    if (it->second == new_sig) {
+                if (const auto it = live_sessions.find(acc_cfg.name); it != live_sessions.end()) {
+                    if (it->second.sig == new_sig) {
                         ++unchanged;
                         continue;
                     }
+                    const LiveSessionEntry old_entry = it->second;
                     const auto rm_st = engine.remove_session(acc_cfg.name);
                     if (!rm_st.ok()) {
                         err_msgs.push_back("update(remove) " + acc_cfg.name + ": " + std::string{rm_st.message()});
                         continue;
                     }
-                    live_session_sigs.erase(it);
+                    live_sessions.erase(it);
                     displayed_states.erase(acc_cfg.name);
                     const auto add_st = engine.add_acceptor(acc_cfg);
                     if (add_st.ok()) {
-                        live_session_sigs[acc_cfg.name] = new_sig;
+                        live_sessions[acc_cfg.name] = LiveSessionEntry{new_sig, std::nullopt, acc_cfg};
                         updated.push_back(acc_cfg.name);
                     } else {
-                        err_msgs.push_back("update(add) " + acc_cfg.name + ": " + std::string{add_st.status().message()});
+                        const auto rb_st = restore_live_session(old_entry);
+                        if (rb_st.ok()) {
+                            live_sessions[acc_cfg.name] = old_entry;
+                            err_msgs.push_back("update(add, rolled back) " + acc_cfg.name + ": " +
+                                               std::string{add_st.status().message()});
+                        } else {
+                            err_msgs.push_back("update(add) " + acc_cfg.name + ": " +
+                                               std::string{add_st.status().message()} +
+                                               "; rollback failed: " + std::string{rb_st.message()});
+                        }
                     }
                     continue;
                 }
                 const auto st = engine.add_acceptor(acc_cfg);
                 if (st.ok()) {
-                    live_session_sigs[acc_cfg.name] = new_sig;
+                    live_sessions[acc_cfg.name] = LiveSessionEntry{new_sig, std::nullopt, acc_cfg};
                     added.push_back(acc_cfg.name);
                 } else {
                     err_msgs.push_back("add " + acc_cfg.name + ": " + std::string{st.status().message()});
@@ -1543,7 +1596,7 @@ int run_engine_instance(EngineInstance &engine, const nf::ConfigDocument &config
             else std::cout << snapshot.name << ": " << state << " generation=" << snapshot.generation << '\n';
             std::cout.flush();
         };
-        for (const auto& [name, _sig] : live_session_sigs) publish_state(name);
+        for (const auto& [name, _entry] : live_sessions) publish_state(name);
         const auto current = active.load(std::memory_order_relaxed);
         if (current != displayed_active) {
             if (args.json)

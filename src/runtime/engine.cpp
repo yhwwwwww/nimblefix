@@ -4454,13 +4454,15 @@ struct EngineRuntime::Impl {
             const auto flow = peer.settings.flow_control.value_or(FlowControlConfig{});
             if (!peer.driver->can_receive()) {
                 if (peer.read_pause_since == 0) peer.read_pause_since = now;
-                if (now - peer.read_pause_since >= flow.receive_pause_timeout_ms) {
+                if (now >= peer.read_pause_since &&
+                    now - peer.read_pause_since >= flow.receive_pause_timeout_ms) {
                     drop_peer(peer, Status{ErrorCode::backlog_timeout}, now, true);
                     continue;
                 }
             } else peer.read_pause_since = 0;
             if (peer.session && peer.session->callback_in_flight.load(std::memory_order_acquire) &&
                 peer.session->callback_started_ms != 0 &&
+                now >= peer.session->callback_started_ms &&
                 now - peer.session->callback_started_ms >= flow.max_delivery_age_ms) {
                 drop_peer(peer, Status{ErrorCode::backlog_timeout}, now, true);
                 continue;
@@ -5388,6 +5390,7 @@ struct EngineRuntime::Impl {
                     !stopping.load(std::memory_order_acquire))
                     (void)begin_connect(*peer, now);
             }
+            now = monotonic_ms();
             if (completed_worker || !last_tick_valid || now != last_tick_ms || shutdown_started) {
                 tick_sessions(now);
                 last_tick_ms = now;

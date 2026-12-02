@@ -576,7 +576,8 @@ int main(int argc, char** argv) {
                 CHECK(rel_upd.find("\"updated\":[\"s2\"]") != std::string::npos);
                 CHECK(rel_upd.find("\"unchanged\":0") != std::string::npos);
 
-                // 4c (R9): changing engine/listener config must return ok:false with requires_restart:true!
+                // 4c (R9): changing engine/listener config (including queue limits, idle_spin, queued, backlog)
+                // must return ok:false with requires_restart:true!
                 write_cfg(ctl_cfg,
                     "version = 1\n"
                     "[engine]\n"
@@ -598,6 +599,128 @@ int main(int argc, char** argv) {
                 const auto rel_restart = exec_cli(binary, root, {"ctl", "--socket", ctl_sock.string(), "reload"}, 1).stdout_text;
                 CHECK(rel_restart.find("\"ok\":false") != std::string::npos);
                 CHECK(rel_restart.find("\"requires_restart\":true") != std::string::npos);
+
+                // Also verify newly-added engine/listener fields trigger requires_restart:true:
+                // max_pending_messages, idle_spin_iterations, engine.queued.worker_threads, listener.backlog.
+                for (const std::string& extra : {
+                    std::string{"max_pending_messages = 512\n"},
+                    std::string{"idle_spin_iterations = 200\n"},
+                    std::string{"[engine.queued]\nworker_threads = 4\n"},
+                }) {
+                    write_cfg(ctl_cfg,
+                        "version = 1\n"
+                        "[engine]\n"
+                        "dispatch = \"inline\"\n"
+                        "schema = \"none\"\n" + extra +
+                        "[engine.storage]\n"
+                        "directory = \"" + ctl_store.string() + "\"\n"
+                        "confirmation = \"appended\"\n"
+                        "[[listeners]]\n"
+                        "name = \"main\"\n"
+                        "endpoint = \"127.0.0.1:0\"\n"
+                        "[[sessions]]\n"
+                        "name = \"s2\"\n"
+                        "role = \"acceptor\"\n"
+                        "listener = \"main\"\n"
+                        "transport = \"FIX.4.4\"\n"
+                        "local_comp_id = \"GW\"\n"
+                        "remote_comp_id = \"CL2_UPDATED\"\n");
+                    const auto rr = exec_cli(binary, root, {"ctl", "--socket", ctl_sock.string(), "reload"}, 1).stdout_text;
+                    CHECK(rr.find("\"ok\":false") != std::string::npos);
+                    CHECK(rr.find("\"requires_restart\":true") != std::string::npos);
+                }
+                write_cfg(ctl_cfg,
+                    "version = 1\n"
+                    "[engine]\n"
+                    "dispatch = \"inline\"\n"
+                    "schema = \"none\"\n"
+                    "[engine.storage]\n"
+                    "directory = \"" + ctl_store.string() + "\"\n"
+                    "confirmation = \"appended\"\n"
+                    "[[listeners]]\n"
+                    "name = \"main\"\n"
+                    "endpoint = \"127.0.0.1:0\"\n"
+                    "backlog = 256\n"
+                    "[[sessions]]\n"
+                    "name = \"s2\"\n"
+                    "role = \"acceptor\"\n"
+                    "listener = \"main\"\n"
+                    "transport = \"FIX.4.4\"\n"
+                    "local_comp_id = \"GW\"\n"
+                    "remote_comp_id = \"CL2_UPDATED\"\n");
+                const auto rr_backlog = exec_cli(binary, root, {"ctl", "--socket", ctl_sock.string(), "reload"}, 1).stdout_text;
+                CHECK(rr_backlog.find("\"ok\":false") != std::string::npos);
+                CHECK(rr_backlog.find("\"requires_restart\":true") != std::string::npos);
+
+                // 4d: failed in-place update must automatically roll back to the previous live session!
+                // Add s3 first, then try swapping s2 & s3 comp IDs (s2 update collides with live s3 -> rolls back!).
+                write_cfg(ctl_cfg,
+                    "version = 1\n"
+                    "[engine]\n"
+                    "dispatch = \"inline\"\n"
+                    "schema = \"none\"\n"
+                    "[engine.storage]\n"
+                    "directory = \"" + ctl_store.string() + "\"\n"
+                    "confirmation = \"appended\"\n"
+                    "[[listeners]]\n"
+                    "name = \"main\"\n"
+                    "endpoint = \"127.0.0.1:0\"\n"
+                    "[[sessions]]\n"
+                    "name = \"s2\"\n"
+                    "role = \"acceptor\"\n"
+                    "listener = \"main\"\n"
+                    "transport = \"FIX.4.4\"\n"
+                    "local_comp_id = \"GW\"\n"
+                    "remote_comp_id = \"CL2_UPDATED\"\n"
+                    "[[sessions]]\n"
+                    "name = \"s3\"\n"
+                    "role = \"acceptor\"\n"
+                    "listener = \"main\"\n"
+                    "transport = \"FIX.4.4\"\n"
+                    "local_comp_id = \"GW\"\n"
+                    "remote_comp_id = \"CL3\"\n");
+                const auto rel_s3 = exec_cli(binary, root, {"ctl", "--socket", ctl_sock.string(), "reload"}).stdout_text;
+                CHECK(rel_s3.find("\"ok\":true") != std::string::npos);
+                CHECK(rel_s3.find("\"added\":[\"s3\"]") != std::string::npos);
+
+                write_cfg(ctl_cfg,
+                    "version = 1\n"
+                    "[engine]\n"
+                    "dispatch = \"inline\"\n"
+                    "schema = \"none\"\n"
+                    "[engine.storage]\n"
+                    "directory = \"" + ctl_store.string() + "\"\n"
+                    "confirmation = \"appended\"\n"
+                    "[[listeners]]\n"
+                    "name = \"main\"\n"
+                    "endpoint = \"127.0.0.1:0\"\n"
+                    "[[sessions]]\n"
+                    "name = \"s2\"\n"
+                    "role = \"acceptor\"\n"
+                    "listener = \"main\"\n"
+                    "transport = \"FIX.4.4\"\n"
+                    "local_comp_id = \"GW\"\n"
+                    "remote_comp_id = \"CL3\"\n"
+                    "[[sessions]]\n"
+                    "name = \"s3\"\n"
+                    "role = \"acceptor\"\n"
+                    "listener = \"main\"\n"
+                    "transport = \"FIX.4.4\"\n"
+                    "local_comp_id = \"GW\"\n"
+                    "remote_comp_id = \"CL2_UPDATED\"\n");
+                const auto rel_rb = exec_cli(binary, root, {"ctl", "--socket", ctl_sock.string(), "reload"}, 1).stdout_text;
+                CHECK(rel_rb.find("\"ok\":false") != std::string::npos);
+                CHECK(rel_rb.find("rolled back") != std::string::npos);
+                // Verify rolled-back s2 still serves CL2_UPDATED live!
+                {
+                    auto c2_rb = tu::RawTcpSocket::connect_loopback(ctl_port);
+                    c2_rb.send_all(tu::make_fix_wire("FIX.4.4", 1, "A", "CL2_UPDATED", "GW", {{98, "0"}, {108, "30"}}));
+                    auto r2_rb = c2_rb.read_fix_frame(5'000);
+                    CHECK(r2_rb.has_value() && (*r2_rb)["35"] == "A");
+                }
+                const auto rm_s3 = exec_cli(binary, root, {
+                    "ctl", "--socket", ctl_sock.string(), "remove-session", "--session", "s3"}).stdout_text;
+                CHECK(rm_s3.find("\"ok\":true") != std::string::npos);
 
                 // 5. remove-session s2
                 const auto rm = exec_cli(binary, root, {
