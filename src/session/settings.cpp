@@ -7,11 +7,12 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <functional>
 #include <limits>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
-#include <unordered_map>
 #include <vector>
 
 namespace nimblefix {
@@ -388,14 +389,14 @@ struct TzifZone {
     if (!valid_iana_zone_name(tz_name)) return nullptr;
 
     static std::mutex cache_mu;
-    static std::unordered_map<std::string, std::shared_ptr<const TzifZone>> cache;
+    static std::map<std::string, std::shared_ptr<const TzifZone>, std::less<>> cache;
 
     try {
-        const std::string key{tz_name};
         {
             std::lock_guard lock(cache_mu);
-            if (const auto it = cache.find(key); it != cache.end()) return it->second;
+            if (const auto it = cache.find(tz_name); it != cache.end()) return it->second;
         }
+        const std::string key{tz_name};
         const char* tzdir = std::getenv("TZDIR");
         const std::string base = (tzdir != nullptr && tzdir[0] != '\0')
             ? std::string{tzdir} : std::string{"/usr/share/zoneinfo"};
@@ -464,46 +465,84 @@ struct LocalInterval {
     std::int64_t end{};
 };
 
-void merge_local_intervals(std::vector<LocalInterval>& intervals) {
-    if (intervals.size() <= 1) return;
-    std::sort(intervals.begin(), intervals.end(), [](const LocalInterval& a, const LocalInterval& b) {
+template <std::size_t InlineCap>
+struct SmallIntervalBuf {
+    std::array<LocalInterval, InlineCap> inline_buf{};
+    std::size_t inline_count{0};
+    std::vector<LocalInterval> heap_buf{};
+    bool spilled{false};
+
+    void push_back(LocalInterval iv) {
+        if (!spilled) {
+            if (inline_count < InlineCap) {
+                inline_buf[inline_count++] = iv;
+                return;
+            }
+            heap_buf.reserve(InlineCap * 2);
+            heap_buf.assign(inline_buf.data(), inline_buf.data() + inline_count);
+            spilled = true;
+        }
+        heap_buf.push_back(iv);
+    }
+
+    [[nodiscard]] LocalInterval* data() noexcept { return spilled ? heap_buf.data() : inline_buf.data(); }
+    [[nodiscard]] const LocalInterval* data() const noexcept { return spilled ? heap_buf.data() : inline_buf.data(); }
+    [[nodiscard]] std::size_t size() const noexcept { return spilled ? heap_buf.size() : inline_count; }
+    [[nodiscard]] bool empty() const noexcept { return size() == 0; }
+    [[nodiscard]] LocalInterval& operator[](std::size_t i) noexcept { return data()[i]; }
+    [[nodiscard]] const LocalInterval& operator[](std::size_t i) const noexcept { return data()[i]; }
+    void resize(std::size_t n) noexcept {
+        if (spilled) heap_buf.resize(n);
+        else inline_count = n;
+    }
+};
+
+template <std::size_t InlineCap>
+void merge_local_intervals(SmallIntervalBuf<InlineCap>& intervals) noexcept {
+    const std::size_t n = intervals.size();
+    if (n <= 1) return;
+    LocalInterval* ptr = intervals.data();
+    std::sort(ptr, ptr + n, [](const LocalInterval& a, const LocalInterval& b) {
         return a.start < b.start || (a.start == b.start && a.end < b.end);
     });
     std::size_t out = 0;
-    for (std::size_t i = 1; i < intervals.size(); ++i) {
-        if (intervals[i].start <= intervals[out].end) {
-            if (intervals[i].end > intervals[out].end) intervals[out].end = intervals[i].end;
+    for (std::size_t i = 1; i < n; ++i) {
+        if (ptr[i].start <= ptr[out].end) {
+            if (ptr[i].end > ptr[out].end) ptr[out].end = ptr[i].end;
         } else {
-            intervals[++out] = intervals[i];
+            ptr[++out] = ptr[i];
         }
     }
     intervals.resize(out + 1);
 }
 
-// Finds the start offset in [0, period) immediately following the largest inactive gap
-// on a periodic ring (24h for daily chains, 7d for weekly chains).
-[[nodiscard]] std::int64_t find_periodic_cycle_origin(std::vector<LocalInterval>& unit_intervals,
-                                                      std::int64_t period) {
+// Resolves the deterministic cycle origin in [0, period) for a chained group:
+// anchored at the start of the merged periodic interval containing `first_declared_start`
+// (wrapping cleanly across 0/period when contiguous segments abut the calendar boundary).
+template <std::size_t InlineCap>
+[[nodiscard]] std::int64_t find_declared_cycle_origin(SmallIntervalBuf<InlineCap>& unit_intervals,
+                                                      std::int64_t period,
+                                                      std::int64_t first_declared_start) noexcept {
     merge_local_intervals(unit_intervals);
     if (unit_intervals.empty()) return 0;
-    if (unit_intervals.size() == 1 && unit_intervals[0].start <= 0 && unit_intervals[0].end >= period) {
+    const std::size_t n = unit_intervals.size();
+    if (n == 1 && unit_intervals[0].start <= 0 && unit_intervals[0].end >= period) {
         return 0;
     }
-    std::int64_t best_gap = -1;
-    std::int64_t best_origin = 0;
-    for (std::size_t i = 0; i < unit_intervals.size(); ++i) {
-        const std::size_t next = (i + 1) % unit_intervals.size();
-        const std::int64_t cur_end = unit_intervals[i].end;
-        const std::int64_t next_start =
-            unit_intervals[next].start + (next == 0 ? period : 0);
-        const std::int64_t gap = next_start - cur_end;
-        const std::int64_t origin = unit_intervals[next].start % period;
-        if (gap > best_gap || (gap == best_gap && origin < best_origin)) {
-            best_gap = gap;
-            best_origin = origin;
+    const std::int64_t norm_first = ((first_declared_start % period) + period) % period;
+    // If touching/overlapping segments wrap continuously across 0/period, treat
+    // [back.start, period + front.end) as one merged interval starting at back.start.
+    if (n >= 2 && unit_intervals[0].start == 0 && unit_intervals[n - 1].end == period) {
+        if (norm_first < unit_intervals[0].end || norm_first >= unit_intervals[n - 1].start) {
+            return unit_intervals[n - 1].start % period;
         }
     }
-    return best_origin;
+    for (std::size_t i = 0; i < n; ++i) {
+        if (norm_first >= unit_intervals[i].start && norm_first < unit_intervals[i].end) {
+            return unit_intervals[i].start % period;
+        }
+    }
+    return norm_first;
 }
 
 [[nodiscard]] std::int64_t canonicalize_chained_local_start(
@@ -515,8 +554,10 @@ void merge_local_intervals(std::vector<LocalInterval>& intervals) {
     // 1970-01-01 was Thursday (wday 4), so Sunday 00:00 of week 0 is -4 days.
     constexpr std::int64_t kWeekEpochOffset = -4 * kSecondsPerDay;
     try {
-        std::vector<LocalInterval> unit_intervals;
-        std::vector<LocalInterval> concrete;
+        SmallIntervalBuf<128> unit_intervals;
+        SmallIntervalBuf<512> concrete;
+        bool has_first_declared = false;
+        std::int64_t first_declared_start = 0;
 
         if (group_has_weekly) {
             const std::int64_t local_week = floor_div(local_sec - kWeekEpochOffset, kSecondsPerWeek);
@@ -530,6 +571,10 @@ void merge_local_intervals(std::vector<LocalInterval>& intervals) {
                         kSecondsPerWeek;
                     const std::int64_t dur = (w_end_raw - w_start + kSecondsPerWeek) % kSecondsPerWeek;
                     if (dur <= 0) continue;
+                    if (!has_first_declared) {
+                        first_declared_start = w_start;
+                        has_first_declared = true;
+                    }
                     if (w_start + dur <= kSecondsPerWeek) {
                         unit_intervals.push_back({w_start, w_start + dur});
                     } else {
@@ -549,6 +594,10 @@ void merge_local_intervals(std::vector<LocalInterval>& intervals) {
                         if ((w.weekdays & static_cast<std::uint8_t>(1U << wd)) == 0) continue;
                         const std::int64_t w_start =
                             static_cast<std::int64_t>(wd) * kSecondsPerDay + w.start_second;
+                        if (!has_first_declared) {
+                            first_declared_start = w_start;
+                            has_first_declared = true;
+                        }
                         if (w_start + dur <= kSecondsPerWeek) {
                             unit_intervals.push_back({w_start, w_start + dur});
                         } else {
@@ -564,9 +613,9 @@ void merge_local_intervals(std::vector<LocalInterval>& intervals) {
             }
             merge_local_intervals(concrete);
             const LocalInterval* matched = nullptr;
-            for (const auto& iv : concrete) {
-                if (local_sec >= iv.start && local_sec < iv.end) {
-                    matched = &iv;
+            for (std::size_t i = 0; i < concrete.size(); ++i) {
+                if (local_sec >= concrete[i].start && local_sec < concrete[i].end) {
+                    matched = &concrete[i];
                     break;
                 }
             }
@@ -575,15 +624,15 @@ void merge_local_intervals(std::vector<LocalInterval>& intervals) {
                 return kWeekEpochOffset + local_week * kSecondsPerWeek;
             }
             const std::int64_t cycle_origin =
-                find_periodic_cycle_origin(unit_intervals, kSecondsPerWeek);
+                find_declared_cycle_origin(unit_intervals, kSecondsPerWeek, first_declared_start);
             const std::int64_t target_cycle =
                 floor_div(matched->start - kWeekEpochOffset - cycle_origin, kSecondsPerWeek);
             std::int64_t anchor = matched->start;
-            for (const auto& iv : concrete) {
+            for (std::size_t i = 0; i < concrete.size(); ++i) {
                 const std::int64_t iv_cycle =
-                    floor_div(iv.start - kWeekEpochOffset - cycle_origin, kSecondsPerWeek);
-                if (iv_cycle == target_cycle && iv.start < anchor) {
-                    anchor = iv.start;
+                    floor_div(concrete[i].start - kWeekEpochOffset - cycle_origin, kSecondsPerWeek);
+                if (iv_cycle == target_cycle && concrete[i].start < anchor) {
+                    anchor = concrete[i].start;
                 }
             }
             return anchor;
@@ -596,6 +645,10 @@ void merge_local_intervals(std::vector<LocalInterval>& intervals) {
                 ? static_cast<std::int64_t>(w.end_second - w.start_second)
                 : static_cast<std::int64_t>(kSecondsPerDay - w.start_second + w.end_second);
             if (dur <= 0) continue;
+            if (!has_first_declared) {
+                first_declared_start = static_cast<std::int64_t>(w.start_second);
+                has_first_declared = true;
+            }
             if (w.start_second < w.end_second) {
                 unit_intervals.push_back({w.start_second, w.end_second});
             } else {
@@ -611,9 +664,9 @@ void merge_local_intervals(std::vector<LocalInterval>& intervals) {
         }
         merge_local_intervals(concrete);
         const LocalInterval* matched = nullptr;
-        for (const auto& iv : concrete) {
-            if (local_sec >= iv.start && local_sec < iv.end) {
-                matched = &iv;
+        for (std::size_t i = 0; i < concrete.size(); ++i) {
+            if (local_sec >= concrete[i].start && local_sec < concrete[i].end) {
+                matched = &concrete[i];
                 break;
             }
         }
@@ -622,12 +675,13 @@ void merge_local_intervals(std::vector<LocalInterval>& intervals) {
             return local_day * kSecondsPerDay;
         }
         const std::int64_t cycle_origin =
-            find_periodic_cycle_origin(unit_intervals, kSecondsPerDay);
+            find_declared_cycle_origin(unit_intervals, kSecondsPerDay, first_declared_start);
         const std::int64_t target_day = floor_div(matched->start - cycle_origin, kSecondsPerDay);
         std::int64_t anchor = matched->start;
-        for (const auto& iv : concrete) {
-            if (floor_div(iv.start - cycle_origin, kSecondsPerDay) == target_day && iv.start < anchor) {
-                anchor = iv.start;
+        for (std::size_t i = 0; i < concrete.size(); ++i) {
+            if (floor_div(concrete[i].start - cycle_origin, kSecondsPerDay) == target_day &&
+                concrete[i].start < anchor) {
+                anchor = concrete[i].start;
             }
         }
         return anchor;

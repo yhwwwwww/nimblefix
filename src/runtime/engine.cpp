@@ -531,7 +531,7 @@ Status EngineRuntime::Impl::open_driver(Peer& peer, SessionRole role) noexcept {
                     }
                 }
                 if (config.message_validator) {
-                    CallbackScope cb_guard(inline_callback_depth);
+                    CallbackScope cb_guard(inline_callback_depth, this);
                     const auto checked = config.message_validator(message);
                     if (!checked.ok()) return finish(checked);
                 }
@@ -612,7 +612,7 @@ Status EngineRuntime::Impl::open_driver(Peer& peer, SessionRole role) noexcept {
                 peer_ptr->last_validated_handler = nullptr;
                 const auto fields = message.fields();
                 {
-                    CallbackScope cb_guard(inline_callback_depth);
+                    CallbackScope cb_guard(inline_callback_depth, this);
                     if (cached != nullptr && fields.size() >= 3 && fields[2].tag == 35 &&
                         fields[2].value == cached->msg_type) {
                         delivered = cached->callback(context, message, info);
@@ -638,7 +638,7 @@ Status EngineRuntime::Impl::open_driver(Peer& peer, SessionRole role) noexcept {
                 peer_ptr->session->state.store(SessionState::active, std::memory_order_release);
             }
             if (!active_callback || queued) return Status::success();
-            CallbackScope cb_guard(inline_callback_depth);
+            CallbackScope cb_guard(inline_callback_depth, this);
             return active_callback(context);
         };
         callbacks.on_error = [this, peer_ptr = &peer](Status status) {
@@ -1192,7 +1192,7 @@ Status EngineRuntime::Impl::start_accepts(Listener& listener, std::size_t listen
         // pending slot consumption, TLS handshake, or receive buffer allocation.
         Status admitted{};
         {
-            CallbackScope cb_guard(inline_callback_depth);
+            CallbackScope cb_guard(inline_callback_depth, this);
             admitted = evaluate_accept_filter(listener, peer_addr, now);
         }
         if (!admitted.ok()) {

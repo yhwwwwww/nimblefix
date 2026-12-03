@@ -1,9 +1,11 @@
 #include "test_process_utils.hpp"
 
+#include <chrono>
 #include <csignal>
 #include <filesystem>
 #include <iostream>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace tu = nimblefix::test_util;
@@ -81,20 +83,34 @@ void exchange(const std::filesystem::path& binary, const std::filesystem::path& 
         const auto m = wait_event(proc, "message");
         CHECK(tu::json_int_field(m, "business_messages").value_or(0) == 1);
 
-        peer.send_all(tu::make_fix_wire(version, 3, "1", "BUY", "SELL", {{112, "INDEPENDENT-TEST"}}));
-        auto hb = peer.read_fix_frame(5'000);
-        CHECK(hb.has_value() && (*hb)["35"] == "0" && (*hb)["112"] == "INDEPENDENT-TEST");
-        CHECK(std::stoull((*hb)["369"]) >= 2);
+        std::uint64_t peer_seq = 3;
+        std::uint64_t server_next_out = 2; // Logon was seq 1.
+        std::uint64_t observed_369 = 0;
+        for (int attempt = 0; attempt < 20; ++attempt) {
+            peer.send_all(tu::make_fix_wire(version, peer_seq++, "1", "BUY", "SELL", {{112, "INDEPENDENT-TEST"}}));
+            auto hb = peer.read_fix_frame(5'000);
+            CHECK(hb.has_value() && (*hb)["35"] == "0" && (*hb)["112"] == "INDEPENDENT-TEST");
+            ++server_next_out;
+            if (hb.has_value() && hb->contains("369")) {
+                observed_369 = std::stoull((*hb)["369"]);
+                if (observed_369 >= 2) break;
+            }
+            // In Queued mode, stdout "message" is emitted inside the worker callback
+            // before complete_delivery() commits tag 369 on the reactor thread.
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        CHECK(observed_369 >= 2);
 
-        peer.send_all(tu::make_fix_wire(version, 4, "2", "BUY", "SELL", {{7, "1"}, {16, "2"}}));
+        peer.send_all(tu::make_fix_wire(version, peer_seq++, "2", "BUY", "SELL",
+                                        {{7, "1"}, {16, std::to_string(server_next_out - 1)}}));
         auto gf = peer.read_fix_frame(5'000);
         CHECK(gf.has_value() && (*gf)["35"] == "4" && (*gf)["43"] == "Y");
-        CHECK((*gf)["123"] == "Y" && (*gf)["34"] == "1" && (*gf)["36"] == "3");
+        CHECK((*gf)["123"] == "Y" && (*gf)["34"] == "1" && (*gf)["36"] == std::to_string(server_next_out));
 
         proc.send_signal(SIGTERM);
         auto lo = peer.read_fix_frame(5'000);
         CHECK(lo.has_value() && (*lo)["35"] == "5");
-        peer.send_all(tu::make_fix_wire(version, 5, "5", "BUY", "SELL"));
+        peer.send_all(tu::make_fix_wire(version, peer_seq++, "5", "BUY", "SELL"));
     }
     const auto done = proc.wait_exit(10'000);
     CHECK(done.exit_code == 128 + SIGTERM);

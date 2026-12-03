@@ -301,6 +301,9 @@ public:
     [[nodiscard]] Result<SessionHandle> add_initiator(InitiatorConfig config,
         std::size_t shard_index = auto_shard) noexcept {
         if (shards_.empty() || !map_mutex_ || !lifecycle_mutex_) return Status{ErrorCode::invalid_config};
+        // Structural additions cannot run synchronously from inside an Inline reactor callback
+        // (nor wait on lifecycle_mutex_ held by an external thread awaiting this shard).
+        if (in_any_inline_callback()) return Status{ErrorCode::not_ready};
         try {
             std::lock_guard lifecycle_lock(*lifecycle_mutex_);
             wait_shards_ready_if_running();
@@ -333,6 +336,7 @@ public:
     [[nodiscard]] Result<SessionHandle> add_acceptor(AcceptorConfig config,
         std::size_t shard_index = auto_shard) noexcept {
         if (shards_.empty() || !map_mutex_ || !lifecycle_mutex_) return Status{ErrorCode::invalid_config};
+        if (in_any_inline_callback()) return Status{ErrorCode::not_ready};
         try {
             std::lock_guard lifecycle_lock(*lifecycle_mutex_);
             wait_shards_ready_if_running();
@@ -384,9 +388,30 @@ public:
     }
 
     // Dynamically remove an initiator or acceptor session (before run() or at runtime).
+    // Lock order invariant (strictly acyclic):
+    //   external callers: lifecycle_mutex_ -> map_mutex_ -> shard admin queue/cv
+    //   Inline callbacks: NEVER acquire lifecycle_mutex_ and NEVER block on any shard cv;
+    //                     under leaf map_mutex_ they enqueue non-blocking async/deferred
+    //                     removal and route unregistration in FIFO order before erasing.
     [[nodiscard]] Status remove_session(std::string_view session_name) noexcept {
         if (shards_.empty() || !map_mutex_ || !lifecycle_mutex_) return Status{ErrorCode::invalid_config};
         try {
+            if (in_any_inline_callback()) {
+                std::lock_guard lock(*map_mutex_);
+                const auto it = sessions_.find(std::string{session_name});
+                if (it == sessions_.end()) return Status{ErrorCode::invalid_value};
+                const SessionMeta meta = it->second;
+                if (meta.shard >= shards_.size()) return Status{ErrorCode::invalid_value};
+                const auto st = shards_[meta.shard]->remove_session_async(session_name);
+                if (!st.ok()) return st;
+                if (meta.is_acceptor && (handshake_shard_ != nullptr || meta.shard != 0)) {
+                    auto& owner = handshake_shard_ ? *handshake_shard_ : *shards_[0];
+                    (void)owner.unregister_remote_acceptor_route_async(
+                        meta.listener, meta.version, meta.local_comp_id, meta.remote_comp_id);
+                }
+                sessions_.erase(it);
+                return Status::success();
+            }
             std::lock_guard lifecycle_lock(*lifecycle_mutex_);
             wait_shards_ready_if_running();
             SessionMeta meta{};
@@ -416,6 +441,7 @@ public:
     [[nodiscard]] Status activate_session(std::string_view session_name) noexcept {
         const std::size_t shard = session_shard(session_name);
         if (shard == auto_shard || shard >= shards_.size()) return Status{ErrorCode::invalid_value};
+        if (in_any_inline_callback()) return shards_[shard]->activate_session_async(session_name);
         return shards_[shard]->activate_session(session_name);
     }
 
@@ -423,6 +449,7 @@ public:
         std::string_view reason = {}) noexcept {
         const std::size_t shard = session_shard(session_name);
         if (shard == auto_shard || shard >= shards_.size()) return Status{ErrorCode::invalid_value};
+        if (in_any_inline_callback()) return shards_[shard]->deactivate_session_async(session_name, reason);
         return shards_[shard]->deactivate_session(session_name, reason);
     }
 
@@ -536,12 +563,14 @@ public:
         std::string_view reason = "admin sequence reset") noexcept {
         const std::size_t shard = session_shard(session_name);
         if (shard == auto_shard || shard >= shards_.size()) return Status{ErrorCode::invalid_value};
+        if (in_any_inline_callback()) return shards_[shard]->request_sequence_reset_async(session_name, reason);
         return shards_[shard]->request_sequence_reset(session_name, reason);
     }
 
     [[nodiscard]] Status adjust_sequences(std::string_view session_name,
         std::uint64_t next_inbound, std::uint64_t next_outbound,
         std::string_view reason = "admin sequence adjust") noexcept {
+        if (in_any_inline_callback()) return Status{ErrorCode::not_ready};
         const std::size_t shard = session_shard(session_name);
         if (shard == auto_shard || shard >= shards_.size()) return Status{ErrorCode::invalid_value};
         return shards_[shard]->adjust_sequences(session_name, next_inbound, next_outbound, reason);
@@ -569,6 +598,14 @@ private:
         std::string local_comp_id;
         std::string remote_comp_id;
     };
+
+    [[nodiscard]] bool in_any_inline_callback() const noexcept {
+        if (handshake_shard_ && handshake_shard_->in_inline_callback()) return true;
+        for (const auto& shard : shards_) {
+            if (shard && shard->in_inline_callback()) return true;
+        }
+        return false;
+    }
 
     void wait_shards_ready_if_running() const noexcept {
         if (!in_run_ || !started_shards_ || !run_finished_) return;

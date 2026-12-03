@@ -9,6 +9,7 @@
 #include <iostream>
 #include <string>
 #include <string_view>
+#include <map>
 #include <thread>
 #include <vector>
 
@@ -704,6 +705,91 @@ void test_primary_dependency_map_bounded() {
     primary.stop();
 }
 
+// ---------------------------------------------------------------------------
+// 7. F1 (2026-12-03 follow-up review): Primary completed checkpoint published
+//    BEFORE Standby catches up MUST NOT drop reply dependencies on Standby.
+// ---------------------------------------------------------------------------
+void test_checkpoint_before_catchup_preserves_dependencies() {
+    TempDir dir("ckp_catchup");
+    const std::string key = ha::session_key(nf::FixVersion::fix44, "CKPDEP", "PEER");
+    const auto p_path = dir.path / "primary" / "session.nfxj";
+    const auto s_path = dir.path / "standby" / "session.nfxj";
+    const std::string p_str = p_path.string();
+
+    nf::JournalConfig jcfg{};
+    jcfg.path = p_str;
+    jcfg.session_key = key;
+    jcfg.capacity_bytes = 64 * 1024;
+    jcfg.segment_bytes = 8 * 1024;
+    jcfg.max_records = 256;
+    auto p_journal = nf::Journal::open(jcfg).value();
+
+    // Write 10 complete inbound -> dependent outbound -> delivery cycles AND publish
+    // a completed checkpoint BEFORE starting Primary/Standby replication.
+    nf::RecordId last_in_id = 0;
+    for (std::uint64_t seq = 1; seq <= 10; ++seq) {
+        auto in_r = p_journal.append(nf::RecordKind::inbound, seq, 0, 0, make_dummy_frame("IN", seq));
+        CHECK(in_r.ok());
+        auto out_r = p_journal.append(nf::RecordKind::outbound, seq, seq, in_r.value().id,
+                                      make_dummy_frame("OUT", seq));
+        CHECK(out_r.ok());
+        auto del_r = p_journal.append(nf::RecordKind::delivery, seq, 0, in_r.value().id, {});
+        CHECK(del_r.ok());
+        last_in_id = in_r.value().id;
+    }
+    CHECK(p_journal.publish_checkpoint(last_in_id, 1).ok());
+
+    // Also add an 11th in-flight cycle where outbound is written with dependency
+    // BEFORE delivery arrives (simulating failover mid-delivery).
+    auto in11 = p_journal.append(nf::RecordKind::inbound, 11, 0, 0, make_dummy_frame("IN11", 11));
+    CHECK(in11.ok());
+    auto out11 = p_journal.append(nf::RecordKind::outbound, 11, 11, in11.value().id,
+                                  make_dummy_frame("OUT11", 11));
+    CHECK(out11.ok());
+
+    ha::PrimaryReplicationConfig prcfg{};
+    prcfg.journal_path = p_path;
+    prcfg.session_key = key;
+    prcfg.bind_host = "127.0.0.1";
+    prcfg.poll_interval_ms = 1;
+    auto primary = ha::JournalReplicationPrimary::start(prcfg).value();
+
+    ha::StandbyReplicationConfig srcfg{};
+    srcfg.journal_path = s_path;
+    srcfg.session_key = key;
+    srcfg.primary_endpoint = primary.bound_endpoint();
+    srcfg.capacity_bytes = jcfg.capacity_bytes;
+    srcfg.segment_bytes = jcfg.segment_bytes;
+    srcfg.max_records = jcfg.max_records;
+    auto standby = ha::JournalReplicationStandby::start(srcfg).value();
+
+    CHECK(primary.wait_caught_up(5000).ok());
+    // In-flight seq 11 has no delivery yet -> exactly 1 tracked dependency; seq 1..10 pruned on delivery.
+    CHECK(primary.status().tracked_inbound_dependencies == 1);
+
+    CHECK(standby.promote().ok());
+    primary.stop();
+
+    // Open Standby's promoted journal and verify EVERY outbound record (1..11)
+    // has its dependency pointing to the exact matching Standby inbound RecordId.
+    const std::string s_str = s_path.string();
+    nf::JournalConfig sjcfg = jcfg;
+    sjcfg.path = s_str;
+    auto s_journal = nf::Journal::open(sjcfg).value();
+    std::map<std::uint64_t, nf::RecordId> standby_in_ids;
+    for (const auto& rec : s_journal.records()) {
+        if (rec.kind == nf::RecordKind::inbound) {
+            standby_in_ids[rec.seq] = rec.id;
+        }
+    }
+    CHECK(standby_in_ids.size() == 11);
+    for (std::uint64_t seq = 1; seq <= 11; ++seq) {
+        const auto* out = s_journal.find_outbound(seq);
+        CHECK(out != nullptr);
+        CHECK(out != nullptr && out->dependency != 0 && out->dependency == standby_in_ids[seq]);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -713,6 +799,7 @@ int main() {
     test_bounded_retention_sync();
     test_barrier_and_fence_contract();
     test_primary_dependency_map_bounded();
+    test_checkpoint_before_catchup_preserves_dependencies();
 
     if (g_failures != 0) {
         std::cerr << "HA replication tests failed with " << g_failures << " failure(s)\n";

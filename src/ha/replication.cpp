@@ -522,23 +522,15 @@ struct JournalReplicationPrimary::Impl {
             std::uint64_t sent_ret_out{0};
             std::uint64_t sent_ret_comp_in{0};
             std::uint32_t current_epoch{1};
+            RecordId first_seen_record_id{0};
             std::optional<JournalTailer> tailer{};
+            // Stream-cursor dependency table: maps Primary inbound RecordId -> MsgSeqNum
+            // strictly for inbound records already read by `tailer` in `current_epoch`
+            // whose matching RecordKind::delivery has NOT yet been streamed by `tailer`.
+            // Never pruned by Primary's ahead-of-stream `.ckp` completion watermark.
             std::map<RecordId, std::uint64_t> inbound_id_to_seq{};
             FrameReader reader{};
             std::chrono::steady_clock::time_point last_tx{};
-
-            void prune_inbound_map(RecordId floor_id, std::uint64_t completed_in_seq) noexcept {
-                if (floor_id > 0 && !inbound_id_to_seq.empty()) {
-                    inbound_id_to_seq.erase(
-                        inbound_id_to_seq.begin(), inbound_id_to_seq.lower_bound(floor_id));
-                }
-                if (completed_in_seq > 0) {
-                    while (!inbound_id_to_seq.empty() &&
-                           inbound_id_to_seq.begin()->second <= completed_in_seq) {
-                        inbound_id_to_seq.erase(inbound_id_to_seq.begin());
-                    }
-                }
-            }
 
             void close_conn() noexcept {
                 if (fd >= 0) {
@@ -551,6 +543,7 @@ struct JournalReplicationPrimary::Impl {
                 sent_ret_out = 0;
                 sent_ret_comp_in = 0;
                 current_epoch = 1;
+                first_seen_record_id = 0;
                 tailer.reset();
                 inbound_id_to_seq.clear();
                 reader.reset();
@@ -596,16 +589,6 @@ struct JournalReplicationPrimary::Impl {
             if (client.fd < 0 || !client.handshake_done) return true;
             (void)poll_primary_checkpoint_retention(ckp_path_str, ckp_cache, ckp_scratch, primary_ret);
             if (!primary_ret.valid) return true;
-            if (primary_ret.epoch == client.current_epoch) {
-                client.prune_inbound_map(primary_ret.lowest_retained_record_id,
-                                         primary_ret.completed_inbound_seq);
-            } else if (primary_ret.epoch > client.current_epoch) {
-                client.prune_inbound_map(primary_ret.lowest_retained_record_id, 0);
-            }
-            {
-                std::lock_guard lock(mu);
-                st.tracked_inbound_dependencies = client.inbound_id_to_seq.size();
-            }
             const bool advanced =
                 primary_ret.epoch > client.sent_ret_epoch ||
                 (primary_ret.epoch == client.sent_ret_epoch &&
@@ -804,27 +787,38 @@ struct JournalReplicationPrimary::Impl {
                         // Refresh Primary retention floor before streaming each record when updated.
                         if (!maybe_send_retention()) break;
 
+                        if (client.first_seen_record_id == 0) {
+                            client.first_seen_record_id = rec.id;
+                        }
                         std::uint64_t dep_seq = 0;
                         if (rec.kind == RecordKind::inbound) {
-                            client.current_epoch = rec.epoch;
+                            if (rec.epoch != client.current_epoch) {
+                                client.current_epoch = rec.epoch;
+                                client.inbound_id_to_seq.clear();
+                                client.first_seen_record_id = rec.id;
+                            }
                             client.inbound_id_to_seq[rec.id] = rec.seq;
                         } else if (rec.kind == RecordKind::epoch_reset) {
                             client.current_epoch = rec.epoch + 1U;
                             client.inbound_id_to_seq.clear();
+                            client.first_seen_record_id = 0;
                         } else if (rec.dependency != 0) {
                             const auto dit = client.inbound_id_to_seq.find(rec.dependency);
                             if (dit != client.inbound_id_to_seq.end()) {
                                 dep_seq = dit->second;
                             } else if (rec.kind == RecordKind::delivery) {
                                 dep_seq = rec.seq;
+                            } else if (rec.kind == RecordKind::outbound &&
+                                       rec.dependency >= client.first_seen_record_id) {
+                                // An in-range inbound dependency vanished from the stream map
+                                // (corrupt journal or missing inbound record); never silently
+                                // drop the dependency to 0.
+                                disconnect_client(Status{ErrorCode::corrupt_store});
+                                break;
                             }
                             if (rec.kind == RecordKind::delivery) {
                                 client.inbound_id_to_seq.erase(rec.dependency);
                             }
-                        }
-                        if (primary_ret.valid && primary_ret.epoch == client.current_epoch) {
-                            client.prune_inbound_map(primary_ret.lowest_retained_record_id,
-                                                     primary_ret.completed_inbound_seq);
                         }
 
                         const std::uint32_t post_epoch =

@@ -1097,6 +1097,248 @@ void test_second_review_regressions() {
     if (g_failures == 0) std::cout << "[PASS] second review regressions R1 (Inline self-remove), R2 (cross-midnight/week chain), R3 (telemetry slot recycle), R4 (uncapped backoff)\n";
 }
 
+// =============================================================================
+// 7. Follow-up review regressions (2026-12-03, efdaa4a):
+//    - F2: ShardedEngine concurrent Inline callback remove_session (2 shards,
+//          handshake isolation shard, and concurrent external management thread)
+//    - F3: TelemetryWriter/TelemetryReader seqlock concurrent slot reuse consistency
+//    - F4: Same-day & same-week long-gap chained windows + reversed contiguous midnight
+//    - F5: TelemetryWriter move constructor & move assignment preserve/reset free_slots_
+// =============================================================================
+void test_followup_review_regressions() {
+    // F2: Concurrent Inline callback remove_session across shards (both normal & handshake-isolated)
+    //     + concurrent external management thread add/remove.
+    for (const bool isolate_hs : {false, true}) {
+        TempDir dir;
+        nf::ShardedEngineConfig scfg{};
+        scfg.shard_count = 2;
+        scfg.isolate_handshakes = isolate_hs;
+        scfg.base.storage.directory = std::filesystem::path(dir.path) / "srv";
+        scfg.base.max_frame_bytes = 2048;
+        scfg.base.logout_timeout_ms = 100;
+        auto server = nf::ShardedEngine<nf::FlatSchema, nf::Inline>::create(scfg).value();
+
+        std::atomic<bool> ready0{false}, ready1{false};
+        std::atomic<int> returned{0};
+        std::atomic<bool> inline_add_rejected{false};
+
+        CHECK(server.on_message([](auto&, const auto&) { return nf::Status::success(); }).ok());
+        CHECK(server.on_session_active([&](nf::SessionContext& ctx) {
+            const std::string name{ctx.session_name()};
+            if (name == "s1") {
+                ready1.store(true, std::memory_order_release);
+                const auto wait_end = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+                while (!ready0.load(std::memory_order_acquire) &&
+                       std::chrono::steady_clock::now() < wait_end) {
+                    std::this_thread::yield();
+                }
+                const auto add_st = server.add_acceptor({"bad_inline", "L", "GW", "CBAD"}, 1);
+                if (!add_st.ok() && add_st.status().code == nf::ErrorCode::not_ready) {
+                    inline_add_rejected.store(true, std::memory_order_release);
+                }
+            } else if (name == "s0") {
+                ready0.store(true, std::memory_order_release);
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            } else {
+                return nf::Status::success();
+            }
+            const auto st = server.remove_session(name);
+            CHECK(st.ok());
+            returned.fetch_add(1, std::memory_order_release);
+            return st;
+        }).ok());
+
+        CHECK(server.add_listener({"L", {"127.0.0.1", 0}}).ok());
+        CHECK(server.add_acceptor({"s0", "L", "GW", "C0"}, 0).ok());
+        CHECK(server.add_acceptor({"s1", "L", "GW", "C1"}, 1).ok());
+
+        std::thread srv_t([&] { CHECK(server.run().ok()); });
+        std::uint16_t port = 0;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (std::chrono::steady_clock::now() < deadline) {
+            const auto ep = server.listener_endpoint("L");
+            if (ep.ok() && ep.value().port != 0 && server.running()) {
+                port = ep.value().port;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        CHECK(port != 0);
+
+        // External management thread concurrently adds/removes unrelated sessions on both shards.
+        std::atomic<bool> mgmt_done{false};
+        std::thread mgmt_t([&] {
+            for (int i = 0; i < 6; ++i) {
+                const std::string n = "ext-" + std::to_string(i);
+                const std::string c = "EXT" + std::to_string(i);
+                CHECK(server.add_acceptor({n, "L", "GW", c}, static_cast<std::size_t>(i & 1)).ok());
+                CHECK(server.remove_session(n).ok());
+            }
+            mgmt_done.store(true, std::memory_order_release);
+        });
+
+        nf::EngineConfig ccfg = scfg.base;
+        ccfg.storage.directory = std::filesystem::path(dir.path) / "cli";
+        auto client = nf::Engine<nf::FlatSchema, nf::Inline>::create(ccfg).value();
+        CHECK(client.on_message([](auto&, const auto&) { return nf::Status::success(); }).ok());
+        CHECK(client.add_initiator({"c1", "C1", "GW", {"127.0.0.1", port}}).ok());
+        CHECK(client.start().ok());
+        while (!ready1.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline) {
+            (void)client.poll_once(1);
+        }
+        CHECK(ready1.load(std::memory_order_acquire));
+        CHECK(client.add_initiator({"c0", "C0", "GW", {"127.0.0.1", port}}).ok());
+        while ((returned.load(std::memory_order_acquire) < 2 || !mgmt_done.load(std::memory_order_acquire)) &&
+               std::chrono::steady_clock::now() < deadline) {
+            (void)client.poll_once(1);
+        }
+        CHECK(returned.load(std::memory_order_acquire) == 2);
+        CHECK(mgmt_done.load(std::memory_order_acquire));
+        CHECK(inline_add_rejected.load(std::memory_order_acquire));
+
+        client.request_stop();
+        while (client.running()) (void)client.poll_once(1);
+        mgmt_t.join();
+        server.request_stop();
+        srv_t.join();
+    }
+
+    // F3: Concurrent TelemetryWriter slot reuse + in-process & second-mapping TelemetryReader
+    //     never observes torn or mixed identities / counters.
+    {
+        TempDir dir;
+        const auto tel_path = std::filesystem::path(dir.path) / "seqlock.nfxt";
+        const std::string name_a(100, 'A');
+        const std::string name_b(100, 'B');
+        auto writer = nf::TelemetryWriter::create(tel_path, 1).value();
+        auto* slot = writer->register_session(name_a, "LOCAL_A", "REMOTE_A");
+        CHECK(slot != nullptr);
+        slot->inbound_frames.store(111, std::memory_order_relaxed);
+
+        auto reader1 = nf::TelemetryReader::open(tel_path).value();
+        auto reader2 = nf::TelemetryReader::open(tel_path).value();
+        std::atomic<bool> go{false}, stop{false};
+        std::atomic<std::uint64_t> bad{0}, seen{0};
+
+        auto reader_fn = [&](const nf::TelemetryReader& r) {
+            while (!go.load(std::memory_order_acquire)) std::this_thread::yield();
+            while (!stop.load(std::memory_order_acquire)) {
+                for (const auto& snap : r.read_all()) {
+                    seen.fetch_add(1, std::memory_order_relaxed);
+                    const bool ok_a = snap.name == name_a && snap.local_comp_id == "LOCAL_A" &&
+                                      snap.remote_comp_id == "REMOTE_A" &&
+                                      (snap.inbound_frames == 0 || snap.inbound_frames == 111);
+                    const bool ok_b = snap.name == name_b && snap.local_comp_id == "LOCAL_B" &&
+                                      snap.remote_comp_id == "REMOTE_B" &&
+                                      (snap.inbound_frames == 0 || snap.inbound_frames == 222);
+                    if (!ok_a && !ok_b) {
+                        bad.fetch_add(1, std::memory_order_relaxed);
+                    }
+                }
+            }
+        };
+
+        std::thread r1(reader_fn, std::cref(reader1));
+        std::thread r2(reader_fn, std::cref(reader2));
+        go.store(true, std::memory_order_release);
+        for (int i = 0; i < 15'000; ++i) {
+            writer->retire_session(slot);
+            writer->release_session(slot);
+            const bool is_b = (i & 1) == 0;
+            slot = writer->register_session(is_b ? name_b : name_a,
+                                            is_b ? "LOCAL_B" : "LOCAL_A",
+                                            is_b ? "REMOTE_B" : "REMOTE_A");
+            CHECK(slot != nullptr);
+            slot->inbound_frames.store(is_b ? 222 : 111, std::memory_order_relaxed);
+            if ((i & 63) == 0) std::this_thread::yield();
+        }
+        stop.store(true, std::memory_order_release);
+        r1.join();
+        r2.join();
+        CHECK(seen.load() > 0);
+        CHECK(bad.load() == 0);
+    }
+
+    // F4: Same-day & same-week long-gap chained windows stay grouped; reversed contiguous midnight still merges.
+    {
+        nf::SessionSchedule day_long{};
+        day_long.enabled = true;
+        day_long.timezone = "UTC";
+        day_long.windows = {
+            nf::ScheduleWindow::daily(nf::all_weekdays_mask, 9U * 3600U, 10U * 3600U, 1),
+            nf::ScheduleWindow::daily(nf::all_weekdays_mask, 21U * 3600U, 23U * 3600U, 1),
+        };
+        CHECK(day_long.validate().ok());
+        const auto d3_am = day_long.window_id(utc_tp(2026, 12, 3, 9, 30, 0));
+        const auto d3_pm = day_long.window_id(utc_tp(2026, 12, 3, 22, 0, 0));
+        const auto d4_am = day_long.window_id(utc_tp(2026, 12, 4, 9, 30, 0));
+        CHECK(d3_am != 0 && d3_am == d3_pm && d4_am != 0 && d4_am != d3_am);
+
+        nf::SessionSchedule wk_long{};
+        wk_long.enabled = true;
+        wk_long.timezone = "UTC";
+        wk_long.windows = {
+            nf::ScheduleWindow::weekly(1, 9U * 3600U, 1, 10U * 3600U, 1),
+            nf::ScheduleWindow::weekly(5, 21U * 3600U, 5, 23U * 3600U, 1),
+        };
+        CHECK(wk_long.validate().ok());
+        const auto mon_am = wk_long.window_id(utc_tp(2026, 11, 30, 9, 30, 0));
+        const auto fri_pm = wk_long.window_id(utc_tp(2026, 12, 4, 22, 0, 0));
+        const auto next_mon = wk_long.window_id(utc_tp(2026, 12, 7, 9, 30, 0));
+        CHECK(mon_am != 0 && mon_am == fri_pm && next_mon != 0 && next_mon != mon_am);
+
+        // Reversed contiguous cross-midnight segments still merge into one trading day.
+        nf::SessionSchedule rev_mid{};
+        rev_mid.enabled = true;
+        rev_mid.timezone = "UTC";
+        rev_mid.windows = {
+            nf::ScheduleWindow::daily(nf::all_weekdays_mask, 0U, 2U * 3600U, 1),
+            nf::ScheduleWindow::daily(nf::all_weekdays_mask, 22U * 3600U, 24U * 3600U, 1),
+        };
+        CHECK(rev_mid.validate().ok());
+        CHECK(rev_mid.window_id(utc_tp(2026, 12, 3, 23, 0, 0)) ==
+              rev_mid.window_id(utc_tp(2026, 12, 4, 1, 0, 0)));
+    }
+
+    // F5: TelemetryWriter move constructor & move assignment preserve and reset free_slots_.
+    {
+        TempDir dir;
+        auto w1 = nf::TelemetryWriter::create(std::filesystem::path(dir.path) / "m1.nfxt", 1).value();
+        auto* s1 = w1->register_session("old", "A", "B");
+        CHECK(s1 != nullptr);
+        w1->retire_session(s1);
+        w1->release_session(s1);
+
+        nf::TelemetryWriter moved_ctor(std::move(*w1));
+        CHECK(w1->register_session("should_fail", "A", "B") == nullptr);
+        auto* s2 = moved_ctor.register_session("new1", "A", "B");
+        CHECK(s2 != nullptr);
+
+        // Move assignment between different-capacity writers (cap=4 -> cap=1) clears old free list.
+        auto w_big = nf::TelemetryWriter::create(std::filesystem::path(dir.path) / "m4.nfxt", 4).value();
+        auto* b0 = w_big->register_session("b0", "A", "B");
+        auto* b1 = w_big->register_session("b1", "A", "B");
+        auto* b2 = w_big->register_session("b2", "A", "B");
+        auto* b3 = w_big->register_session("b3", "A", "B");
+        CHECK(b0 && b1 && b2 && b3);
+        w_big->retire_session(b2);
+        w_big->release_session(b2);
+
+        auto w_small = nf::TelemetryWriter::create(std::filesystem::path(dir.path) / "m1b.nfxt", 1).value();
+        auto* sm0 = w_small->register_session("sm0", "A", "B");
+        CHECK(sm0 != nullptr);
+        w_small->retire_session(sm0);
+        w_small->release_session(sm0);
+
+        // Move w_small (cap=1, free={0}) into w_big (cap=4, free={2}): target must now have cap=1, free={0}.
+        *w_big = std::move(*w_small);
+        CHECK(w_big->register_session("fit0", "A", "B") != nullptr);
+        CHECK(w_big->register_session("overflow", "A", "B") == nullptr);
+    }
+
+    if (g_failures == 0) std::cout << "[PASS] follow-up review regressions F2 (Sharded Inline remove), F3 (Telemetry seqlock), F4 (long-gap chained schedule), F5 (TelemetryWriter move)\n";
+}
+
 } // namespace
 
 int main() {
@@ -1106,5 +1348,6 @@ int main() {
     test_sharded_handshake_isolation_and_dynamic_sessions();
     test_review_r1_r6_r7_r8_regressions();
     test_second_review_regressions();
+    test_followup_review_regressions();
     return g_failures == 0 ? 0 : 1;
 }

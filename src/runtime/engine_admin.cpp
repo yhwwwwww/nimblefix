@@ -616,7 +616,7 @@ void EngineRuntime::Impl::drain_admin_commands(std::uint64_t now) noexcept {
                 cmd.reply->done = true;
             }
             cmd.reply->cv.notify_all();
-        } else if (!st.ok()) {
+        } else if (!st.ok() && cmd.kind != AdminCommandKind::unregister_remote_route) {
             report_error(cmd.session_name, st);
         }
     }
@@ -729,6 +729,76 @@ Status EngineRuntime::Impl::submit_sync_admin(AdminCommand cmd,
             out_handle->emplace(std::move(*reply->handle));
         }
         return reply->status;
+    } catch (...) {
+        return Status{ErrorCode::capacity_exceeded};
+    }
+}
+
+Status EngineRuntime::Impl::submit_async_admin(AdminCommand cmd) noexcept {
+    try {
+        if (detail::tls_inline_callback_impl == this) {
+            switch (cmd.kind) {
+            case AdminCommandKind::remove_session: {
+                std::shared_ptr<SessionControl> target;
+                {
+                    std::lock_guard lock(sessions_mutex);
+                    for (const auto& s : sessions) {
+                        if (s && s->name == cmd.session_name && !s->removed.load(std::memory_order_acquire)) {
+                            target = s;
+                            break;
+                        }
+                    }
+                }
+                if (!target) return Status{ErrorCode::invalid_value};
+                target->removed.store(true, std::memory_order_release);
+                target->pending_completion.reset();
+                if (target->sender) target->sender->mark_stopped();
+                retire_session_telemetry(target);
+                deferred_inline_admin.push_back(std::move(cmd));
+                return Status::success();
+            }
+            case AdminCommandKind::activate_session:
+            case AdminCommandKind::deactivate_session: {
+                std::shared_ptr<SessionControl> target;
+                {
+                    std::lock_guard lock(sessions_mutex);
+                    for (const auto& s : sessions) {
+                        if (s && s->name == cmd.session_name && !s->removed.load(std::memory_order_acquire)) {
+                            target = s;
+                            break;
+                        }
+                    }
+                }
+                if (!target) return Status{ErrorCode::invalid_value};
+                target->deactivated.store(cmd.kind == AdminCommandKind::deactivate_session,
+                                          std::memory_order_release);
+                deferred_inline_admin.push_back(std::move(cmd));
+                return Status::success();
+            }
+            case AdminCommandKind::unregister_remote_route:
+            case AdminCommandKind::logout:
+            case AdminCommandKind::reconnect:
+            case AdminCommandKind::sequence_reset:
+                deferred_inline_admin.push_back(std::move(cmd));
+                return Status::success();
+            case AdminCommandKind::add_initiator:
+            case AdminCommandKind::add_acceptor:
+            case AdminCommandKind::register_remote_route:
+            case AdminCommandKind::adjust_sequences:
+                return Status{ErrorCode::not_ready};
+            }
+            return Status{ErrorCode::not_ready};
+        }
+        cmd.reply.reset();
+        {
+            std::lock_guard lock(admin_mutex);
+            if (life->load(std::memory_order_acquire) != EngineLife::running)
+                return Status{ErrorCode::engine_stopped};
+            admin_commands.push_back(std::move(cmd));
+            has_admin_commands.store(true, std::memory_order_release);
+        }
+        wake();
+        return Status::success();
     } catch (...) {
         return Status{ErrorCode::capacity_exceeded};
     }
@@ -948,6 +1018,84 @@ Status EngineRuntime::unregister_remote_acceptor_route(std::string_view listener
         cmd.remote_route.local_comp_id = std::string{local_comp_id};
         cmd.remote_route.remote_comp_id = std::string{remote_comp_id};
         return impl_->submit_sync_admin(std::move(cmd));
+    } catch (...) {
+        return Status{ErrorCode::capacity_exceeded};
+    }
+}
+
+bool EngineRuntime::in_inline_callback() const noexcept {
+    return impl_ != nullptr && detail::tls_inline_callback_impl == impl_.get();
+}
+
+Status EngineRuntime::unregister_remote_acceptor_route_async(std::string_view listener_name,
+    FixVersion version, std::string_view local_comp_id, std::string_view remote_comp_id) noexcept {
+    if (!impl_) return Status{ErrorCode::invalid_config};
+    try {
+        if (!impl_->has_run.load(std::memory_order_acquire)) {
+            return impl_->unregister_remote_route_impl(listener_name, version, local_comp_id, remote_comp_id);
+        }
+        Impl::AdminCommand cmd{};
+        cmd.kind = Impl::AdminCommandKind::unregister_remote_route;
+        cmd.route_listener_name = std::string{listener_name};
+        cmd.remote_route.version = version;
+        cmd.remote_route.local_comp_id = std::string{local_comp_id};
+        cmd.remote_route.remote_comp_id = std::string{remote_comp_id};
+        return impl_->submit_async_admin(std::move(cmd));
+    } catch (...) {
+        return Status{ErrorCode::capacity_exceeded};
+    }
+}
+
+Status EngineRuntime::remove_session_async(std::string_view session_name) noexcept {
+    if (!impl_ || session_name.empty()) return Status{ErrorCode::invalid_value};
+    if (!impl_->has_run.load(std::memory_order_acquire)) {
+        return impl_->remove_session_impl(session_name, monotonic_ms(), false);
+    }
+    try {
+        Impl::AdminCommand cmd{};
+        cmd.kind = Impl::AdminCommandKind::remove_session;
+        cmd.session_name = std::string{session_name};
+        return impl_->submit_async_admin(std::move(cmd));
+    } catch (...) {
+        return Status{ErrorCode::capacity_exceeded};
+    }
+}
+
+Status EngineRuntime::activate_session_async(std::string_view session_name) noexcept {
+    if (!impl_ || session_name.empty()) return Status{ErrorCode::invalid_value};
+    try {
+        Impl::AdminCommand cmd{};
+        cmd.kind = Impl::AdminCommandKind::activate_session;
+        cmd.session_name = std::string{session_name};
+        return impl_->submit_async_admin(std::move(cmd));
+    } catch (...) {
+        return Status{ErrorCode::capacity_exceeded};
+    }
+}
+
+Status EngineRuntime::deactivate_session_async(std::string_view session_name,
+    std::string_view reason) noexcept {
+    if (!impl_ || session_name.empty()) return Status{ErrorCode::invalid_value};
+    try {
+        Impl::AdminCommand cmd{};
+        cmd.kind = Impl::AdminCommandKind::deactivate_session;
+        cmd.session_name = std::string{session_name};
+        cmd.reason = std::string{reason};
+        return impl_->submit_async_admin(std::move(cmd));
+    } catch (...) {
+        return Status{ErrorCode::capacity_exceeded};
+    }
+}
+
+Status EngineRuntime::request_sequence_reset_async(std::string_view session_name,
+    std::string_view reason) noexcept {
+    if (!impl_ || session_name.empty()) return Status{ErrorCode::invalid_value};
+    try {
+        Impl::AdminCommand cmd{};
+        cmd.kind = Impl::AdminCommandKind::sequence_reset;
+        cmd.session_name = std::string{session_name};
+        cmd.reason = std::string{reason};
+        return impl_->submit_async_admin(std::move(cmd));
     } catch (...) {
         return Status{ErrorCode::capacity_exceeded};
     }

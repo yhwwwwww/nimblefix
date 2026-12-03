@@ -126,6 +126,16 @@ struct alignas(64) TelemetryHistogram {
         if (ns > cur_max) max_ns.store(ns, std::memory_order_relaxed);
     }
 
+    void reset_relaxed() noexcept {
+        count.store(0, std::memory_order_relaxed);
+        sum_ns.store(0, std::memory_order_relaxed);
+        min_ns.store(std::numeric_limits<std::uint64_t>::max(), std::memory_order_relaxed);
+        max_ns.store(0, std::memory_order_relaxed);
+        for (std::size_t i = 0; i < bucket_count; ++i) {
+            buckets[i].store(0, std::memory_order_relaxed);
+        }
+    }
+
     [[nodiscard]] StageLatencySummary summarize() const noexcept {
         StageLatencySummary out{};
         std::array<std::uint64_t, bucket_count> snap{};
@@ -165,12 +175,21 @@ struct alignas(64) TelemetryHistogram {
 };
 
 struct alignas(64) TelemetrySessionSlot {
+    static constexpr std::size_t kNameBytes = 128;
+    static constexpr std::size_t kCompBytes = 64;
+
+    // Seqlock generation counter guarding slot identity & counter resets across
+    // concurrent retirement/reuse: odd = writer mutating slot, even = quiescent.
+    std::atomic<std::uint64_t> version{0};
     std::atomic<std::uint8_t> occupied{0};
     std::atomic<std::uint8_t> state{0}; // SessionState
     std::uint8_t reserved_pad[6]{};
-    char name[128]{};
-    char local_comp_id[64]{};
-    char remote_comp_id[64]{};
+    // Atomic 64-bit word storage for identity strings so concurrent in-process
+    // TelemetryReader threads and cross-process mmap readers never experience
+    // non-atomic C++ data races during slot reuse.
+    std::atomic<std::uint64_t> name_words[kNameBytes / sizeof(std::uint64_t)]{};
+    std::atomic<std::uint64_t> local_comp_words[kCompBytes / sizeof(std::uint64_t)]{};
+    std::atomic<std::uint64_t> remote_comp_words[kCompBytes / sizeof(std::uint64_t)]{};
 
     std::atomic<std::uint64_t> generation{0};
     std::atomic<std::uint64_t> next_inbound_seq{1};
@@ -186,6 +205,48 @@ struct alignas(64) TelemetrySessionSlot {
     std::atomic<std::uint64_t> last_update_ns{0};
 
     TelemetryHistogram stages[static_cast<std::size_t>(TelemetryStage::count)]{};
+
+    void reset_counters_relaxed() noexcept {
+        state.store(0, std::memory_order_relaxed);
+        generation.store(0, std::memory_order_relaxed);
+        next_inbound_seq.store(1, std::memory_order_relaxed);
+        next_outbound_seq.store(1, std::memory_order_relaxed);
+        inbound_frames.store(0, std::memory_order_relaxed);
+        outbound_frames.store(0, std::memory_order_relaxed);
+        business_deliveries.store(0, std::memory_order_relaxed);
+        inbound_bytes.store(0, std::memory_order_relaxed);
+        outbound_bytes.store(0, std::memory_order_relaxed);
+        error_count.store(0, std::memory_order_relaxed);
+        unexpected_fields.store(0, std::memory_order_relaxed);
+        active_endpoint_index.store(0, std::memory_order_relaxed);
+        last_update_ns.store(0, std::memory_order_relaxed);
+        for (std::size_t s = 0; s < static_cast<std::size_t>(TelemetryStage::count); ++s) {
+            stages[s].reset_relaxed();
+        }
+    }
+
+    template <std::size_t Words>
+    static void store_atomic_cstr(std::atomic<std::uint64_t> (&dst)[Words],
+                                  std::string_view src) noexcept {
+        char buf[Words * sizeof(std::uint64_t)]{};
+        const std::size_t n = std::min(src.size(), sizeof(buf) - 1);
+        if (n != 0) std::memcpy(buf, src.data(), n);
+        for (std::size_t i = 0; i < Words; ++i) {
+            std::uint64_t word = 0;
+            std::memcpy(&word, buf + i * sizeof(std::uint64_t), sizeof(std::uint64_t));
+            dst[i].store(word, std::memory_order_relaxed);
+        }
+    }
+
+    template <std::size_t Words>
+    static void load_atomic_cstr(const std::atomic<std::uint64_t> (&src)[Words],
+                                 char (&out)[Words * sizeof(std::uint64_t)]) noexcept {
+        for (std::size_t i = 0; i < Words; ++i) {
+            const std::uint64_t word = src[i].load(std::memory_order_relaxed);
+            std::memcpy(out + i * sizeof(std::uint64_t), &word, sizeof(std::uint64_t));
+        }
+        out[sizeof(out) - 1] = '\0';
+    }
 
     void record_stage(TelemetryStage stage, std::uint64_t elapsed_ns) noexcept {
         stages[static_cast<std::size_t>(stage)].record(elapsed_ns);
@@ -219,7 +280,7 @@ struct alignas(64) TelemetrySessionSlot {
 
 struct alignas(64) TelemetryHeader {
     static constexpr char kMagic[8] = {'N', 'F', 'X', 'T', 'E', 'L', '0', '1'};
-    static constexpr std::uint32_t kFormatVersion = 1;
+    static constexpr std::uint32_t kFormatVersion = 2;
 
     char magic[8]{};
     std::uint32_t format_version{};
@@ -256,20 +317,27 @@ class TelemetryWriter {
 public:
     TelemetryWriter(const TelemetryWriter&) = delete;
     TelemetryWriter& operator=(const TelemetryWriter&) = delete;
-    TelemetryWriter(TelemetryWriter&& other) noexcept
-        : fd_(std::exchange(other.fd_, -1)),
-          mapping_(std::exchange(other.mapping_, nullptr)),
-          mapped_bytes_(std::exchange(other.mapped_bytes_, 0)),
-          max_sessions_(std::exchange(other.max_sessions_, 0)),
-          path_(std::move(other.path_)) {}
-    TelemetryWriter& operator=(TelemetryWriter&& other) noexcept {
-        if (this == &other) return *this;
-        close();
+    TelemetryWriter(TelemetryWriter&& other) noexcept {
+        std::lock_guard lock(other.alloc_mutex_);
         fd_ = std::exchange(other.fd_, -1);
         mapping_ = std::exchange(other.mapping_, nullptr);
         mapped_bytes_ = std::exchange(other.mapped_bytes_, 0);
         max_sessions_ = std::exchange(other.max_sessions_, 0);
         path_ = std::move(other.path_);
+        free_slots_ = std::move(other.free_slots_);
+        other.free_slots_.clear();
+    }
+    TelemetryWriter& operator=(TelemetryWriter&& other) noexcept {
+        if (this == &other) return *this;
+        std::scoped_lock lock(alloc_mutex_, other.alloc_mutex_);
+        close_unlocked();
+        fd_ = std::exchange(other.fd_, -1);
+        mapping_ = std::exchange(other.mapping_, nullptr);
+        mapped_bytes_ = std::exchange(other.mapped_bytes_, 0);
+        max_sessions_ = std::exchange(other.max_sessions_, 0);
+        path_ = std::move(other.path_);
+        free_slots_ = std::move(other.free_slots_);
+        other.free_slots_.clear();
         return *this;
     }
     ~TelemetryWriter() { close(); }
@@ -300,7 +368,7 @@ public:
                 return Status{ErrorCode::io_error, 0, static_cast<std::size_t>(err)};
             }
             std::memset(mem, 0, total_bytes);
-            auto* hdr = static_cast<TelemetryHeader*>(mem);
+            auto* hdr = new (mem) TelemetryHeader{};
             std::memcpy(hdr->magic, TelemetryHeader::kMagic, sizeof(hdr->magic));
             hdr->format_version = TelemetryHeader::kFormatVersion;
             hdr->max_sessions = static_cast<std::uint32_t>(max_sessions);
@@ -308,6 +376,14 @@ public:
             hdr->created_ns = telemetry_now_ns();
             hdr->slot_size_bytes = static_cast<std::uint32_t>(sizeof(TelemetrySessionSlot));
             hdr->active_sessions.store(0, std::memory_order_release);
+            // Construct all TelemetrySessionSlot objects once up front so subsequent
+            // slot reuse only performs atomic updates under the seqlock (never placement new
+            // over live atomics being read concurrently by TelemetryReader).
+            auto* slots_base = reinterpret_cast<TelemetrySessionSlot*>(
+                static_cast<char*>(mem) + sizeof(TelemetryHeader));
+            for (std::size_t i = 0; i < max_sessions; ++i) {
+                new (slots_base + i) TelemetrySessionSlot{};
+            }
 
             auto writer = std::shared_ptr<TelemetryWriter>(new TelemetryWriter{});
             writer->fd_ = fd;
@@ -340,12 +416,16 @@ public:
             if (idx >= max_sessions_) return nullptr;
         }
         auto* slot = slot_at(idx);
-        slot->occupied.store(0, std::memory_order_release);
-        new (slot) TelemetrySessionSlot{};
-        copy_cstr(slot->name, sizeof(slot->name), name);
-        copy_cstr(slot->local_comp_id, sizeof(slot->local_comp_id), local_comp_id);
-        copy_cstr(slot->remote_comp_id, sizeof(slot->remote_comp_id), remote_comp_id);
-        slot->occupied.store(1, std::memory_order_release);
+        // Enter seqlock write critical section (odd version) so concurrent readers
+        // never observe a torn identity or stale counters from a previous occupant.
+        slot->version.fetch_add(1ULL, std::memory_order_acq_rel);
+        slot->occupied.store(0, std::memory_order_relaxed);
+        slot->reset_counters_relaxed();
+        TelemetrySessionSlot::store_atomic_cstr(slot->name_words, name);
+        TelemetrySessionSlot::store_atomic_cstr(slot->local_comp_words, local_comp_id);
+        TelemetrySessionSlot::store_atomic_cstr(slot->remote_comp_words, remote_comp_id);
+        slot->occupied.store(1, std::memory_order_relaxed);
+        slot->version.fetch_add(1ULL, std::memory_order_release);
         if (!reused) {
             hdr->active_sessions.store(static_cast<std::uint32_t>(idx + 1), std::memory_order_release);
         }
@@ -355,20 +435,29 @@ public:
     // Phase 1 of slot teardown: immediately hide the retired session from TelemetryReader
     // without recycling the slot yet (in-flight workers/peers may still hold the old pointer).
     void retire_session(TelemetrySessionSlot* slot) noexcept {
+        std::lock_guard lock(alloc_mutex_);
         if (mapping_ == nullptr || slot == nullptr) return;
         const std::size_t idx = slot_index(slot);
         if (idx >= max_sessions_) return;
-        slot->occupied.store(0, std::memory_order_release);
+        if (slot->occupied.load(std::memory_order_relaxed) != 0) {
+            slot->version.fetch_add(1ULL, std::memory_order_acq_rel);
+            slot->occupied.store(0, std::memory_order_relaxed);
+            slot->version.fetch_add(1ULL, std::memory_order_release);
+        }
     }
 
     // Phase 2 of slot teardown: called once no writer/peer/worker holds a reference to `slot`.
     // Marks the slot unoccupied and returns its index to the reusable free list.
     void release_session(TelemetrySessionSlot* slot) noexcept {
-        if (mapping_ == nullptr || slot == nullptr) return;
         std::lock_guard lock(alloc_mutex_);
+        if (mapping_ == nullptr || slot == nullptr) return;
         const std::size_t idx = slot_index(slot);
         if (idx >= max_sessions_) return;
-        slot->occupied.store(0, std::memory_order_release);
+        if (slot->occupied.load(std::memory_order_relaxed) != 0) {
+            slot->version.fetch_add(1ULL, std::memory_order_acq_rel);
+            slot->occupied.store(0, std::memory_order_relaxed);
+            slot->version.fetch_add(1ULL, std::memory_order_release);
+        }
         try {
             if (std::find(free_slots_.begin(), free_slots_.end(), idx) == free_slots_.end()) {
                 free_slots_.push_back(idx);
@@ -392,13 +481,6 @@ private:
         return diff < max_sessions_ ? diff : max_sessions_;
     }
 
-    static void copy_cstr(char* dst, std::size_t cap, std::string_view src) noexcept {
-        if (cap == 0) return;
-        const std::size_t n = std::min(src.size(), cap - 1);
-        if (n != 0) std::memcpy(dst, src.data(), n);
-        dst[n] = '\0';
-    }
-
     [[nodiscard]] TelemetryHeader* header() noexcept {
         return static_cast<TelemetryHeader*>(mapping_);
     }
@@ -408,16 +490,23 @@ private:
         return reinterpret_cast<TelemetrySessionSlot*>(base) + index;
     }
 
-    void close() noexcept {
+    void close_unlocked() noexcept {
         if (mapping_ != nullptr && mapping_ != MAP_FAILED) {
             (void)::munmap(const_cast<void*>(mapping_), mapped_bytes_);
         }
         mapping_ = nullptr;
         mapped_bytes_ = 0;
+        max_sessions_ = 0;
+        free_slots_.clear();
         if (fd_ >= 0) {
             ::close(fd_);
             fd_ = -1;
         }
+    }
+
+    void close() noexcept {
+        std::lock_guard lock(alloc_mutex_);
+        close_unlocked();
     }
 
     int fd_{-1};
@@ -499,28 +588,51 @@ public:
         out.reserve(active);
         for (std::size_t i = 0; i < active; ++i) {
             const auto& slot = base[i];
-            if (slot.occupied.load(std::memory_order_acquire) == 0) continue;
-            TelemetrySessionSnapshot snap;
-            snap.name = std::string{slot.name, ::strnlen(slot.name, sizeof(slot.name))};
-            snap.local_comp_id = std::string{slot.local_comp_id, ::strnlen(slot.local_comp_id, sizeof(slot.local_comp_id))};
-            snap.remote_comp_id = std::string{slot.remote_comp_id, ::strnlen(slot.remote_comp_id, sizeof(slot.remote_comp_id))};
-            snap.state = static_cast<SessionState>(slot.state.load(std::memory_order_acquire));
-            snap.generation = slot.generation.load(std::memory_order_relaxed);
-            snap.next_inbound_seq = slot.next_inbound_seq.load(std::memory_order_relaxed);
-            snap.next_outbound_seq = slot.next_outbound_seq.load(std::memory_order_relaxed);
-            snap.inbound_frames = slot.inbound_frames.load(std::memory_order_relaxed);
-            snap.outbound_frames = slot.outbound_frames.load(std::memory_order_relaxed);
-            snap.business_deliveries = slot.business_deliveries.load(std::memory_order_relaxed);
-            snap.inbound_bytes = slot.inbound_bytes.load(std::memory_order_relaxed);
-            snap.outbound_bytes = slot.outbound_bytes.load(std::memory_order_relaxed);
-            snap.error_count = slot.error_count.load(std::memory_order_relaxed);
-            snap.unexpected_fields = slot.unexpected_fields.load(std::memory_order_relaxed);
-            snap.active_endpoint_index = slot.active_endpoint_index.load(std::memory_order_relaxed);
-            snap.last_update_ns = slot.last_update_ns.load(std::memory_order_relaxed);
-            for (std::size_t s = 0; s < static_cast<std::size_t>(TelemetryStage::count); ++s) {
-                snap.stages[s] = slot.stages[s].summarize();
+            for (unsigned attempt = 0; attempt < 64; ++attempt) {
+                const std::uint64_t v1 = slot.version.load(std::memory_order_acquire);
+                if ((v1 & 1ULL) != 0ULL) {
+                    continue;
+                }
+                const std::uint8_t occ = slot.occupied.load(std::memory_order_relaxed);
+                if (occ == 0) {
+                    std::atomic_thread_fence(std::memory_order_acquire);
+                    if (slot.version.load(std::memory_order_acquire) == v1) break;
+                    continue;
+                }
+                char name_buf[TelemetrySessionSlot::kNameBytes]{};
+                char local_buf[TelemetrySessionSlot::kCompBytes]{};
+                char remote_buf[TelemetrySessionSlot::kCompBytes]{};
+                TelemetrySessionSlot::load_atomic_cstr(slot.name_words, name_buf);
+                TelemetrySessionSlot::load_atomic_cstr(slot.local_comp_words, local_buf);
+                TelemetrySessionSlot::load_atomic_cstr(slot.remote_comp_words, remote_buf);
+
+                TelemetrySessionSnapshot snap;
+                snap.state = static_cast<SessionState>(slot.state.load(std::memory_order_relaxed));
+                snap.generation = slot.generation.load(std::memory_order_relaxed);
+                snap.next_inbound_seq = slot.next_inbound_seq.load(std::memory_order_relaxed);
+                snap.next_outbound_seq = slot.next_outbound_seq.load(std::memory_order_relaxed);
+                snap.inbound_frames = slot.inbound_frames.load(std::memory_order_relaxed);
+                snap.outbound_frames = slot.outbound_frames.load(std::memory_order_relaxed);
+                snap.business_deliveries = slot.business_deliveries.load(std::memory_order_relaxed);
+                snap.inbound_bytes = slot.inbound_bytes.load(std::memory_order_relaxed);
+                snap.outbound_bytes = slot.outbound_bytes.load(std::memory_order_relaxed);
+                snap.error_count = slot.error_count.load(std::memory_order_relaxed);
+                snap.unexpected_fields = slot.unexpected_fields.load(std::memory_order_relaxed);
+                snap.active_endpoint_index = slot.active_endpoint_index.load(std::memory_order_relaxed);
+                snap.last_update_ns = slot.last_update_ns.load(std::memory_order_relaxed);
+                for (std::size_t s = 0; s < static_cast<std::size_t>(TelemetryStage::count); ++s) {
+                    snap.stages[s] = slot.stages[s].summarize();
+                }
+                std::atomic_thread_fence(std::memory_order_acquire);
+                const std::uint64_t v2 = slot.version.load(std::memory_order_acquire);
+                if (v1 == v2) {
+                    snap.name = std::string{name_buf, ::strnlen(name_buf, sizeof(name_buf))};
+                    snap.local_comp_id = std::string{local_buf, ::strnlen(local_buf, sizeof(local_buf))};
+                    snap.remote_comp_id = std::string{remote_buf, ::strnlen(remote_buf, sizeof(remote_buf))};
+                    out.push_back(std::move(snap));
+                    break;
+                }
             }
-            out.push_back(std::move(snap));
         }
         return out;
     }
@@ -577,6 +689,7 @@ private:
         }
         mapping_ = nullptr;
         mapped_bytes_ = 0;
+        max_sessions_ = 0;
         if (fd_ >= 0) {
             ::close(fd_);
             fd_ = -1;

@@ -125,10 +125,20 @@ struct DeliveryCompletion {
     bool active_callback{};
 };
 
+inline thread_local const void* tls_inline_callback_impl = nullptr;
+
 struct CallbackScope {
     std::size_t& depth;
-    explicit CallbackScope(std::size_t& target) noexcept : depth(target) { ++depth; }
-    ~CallbackScope() noexcept { --depth; }
+    const void* prev_impl;
+    CallbackScope(std::size_t& target, const void* impl_ptr) noexcept
+        : depth(target), prev_impl(tls_inline_callback_impl) {
+        ++depth;
+        tls_inline_callback_impl = impl_ptr;
+    }
+    ~CallbackScope() noexcept {
+        tls_inline_callback_impl = prev_impl;
+        --depth;
+    }
     CallbackScope(const CallbackScope&) = delete;
     CallbackScope& operator=(const CallbackScope&) = delete;
 };
@@ -715,6 +725,7 @@ struct EngineRuntime::Impl {
     void drain_deferred_inline_admin(std::uint64_t now) noexcept;
     [[nodiscard]] Status submit_sync_admin(AdminCommand cmd,
                                            std::optional<SessionHandle>* out_handle = nullptr) noexcept;
+    [[nodiscard]] Status submit_async_admin(AdminCommand cmd) noexcept;
 
     std::unique_ptr<IoBackend> io_backend;
     Status io_backend_status{};

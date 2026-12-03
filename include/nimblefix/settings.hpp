@@ -45,6 +45,11 @@ struct AuthenticationConfig {
 //   2. Multi-day continuous windows (start_weekday in 0..6, end_weekday in 0..6), e.g. Sunday 17:00 -> Friday 16:00.
 //   3. Chained windows: multiple segments sharing the same non-zero `chain_group` share one logical
 //      window_id (so reset_on_schedule_boundary does not reset between chained intra-day or weekly segments).
+//      The logical cycle (24h for daily-only groups, 7d for groups containing a weekly window) is anchored
+//      at the start of the first declared window in that `chain_group` (after merging any contiguous or
+//      overlapping segments across midnight/week boundaries). Declare segments in logical trading-cycle
+//      order (e.g. [{09:00-10:00}, {21:00-23:00}] for same-day, or [{22:00-23:30}, {00:30-02:00}] for
+//      an overnight trading day with a midnight maintenance break).
 struct ScheduleWindow {
     std::uint8_t weekdays{all_weekdays_mask};
     std::uint32_t start_second{0};

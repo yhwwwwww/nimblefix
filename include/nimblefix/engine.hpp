@@ -245,6 +245,18 @@ public:
     [[nodiscard]] Status unregister_remote_acceptor_route(std::string_view listener_name,
         FixVersion version, std::string_view local_comp_id,
         std::string_view remote_comp_id) noexcept;
+    // Non-blocking async admin helpers used by ShardedEngine when invoked from inside
+    // an Inline reactor callback so cross-shard teardown never blocks another reactor.
+    [[nodiscard]] bool in_inline_callback() const noexcept;
+    [[nodiscard]] Status unregister_remote_acceptor_route_async(std::string_view listener_name,
+        FixVersion version, std::string_view local_comp_id,
+        std::string_view remote_comp_id) noexcept;
+    [[nodiscard]] Status remove_session_async(std::string_view session_name) noexcept;
+    [[nodiscard]] Status activate_session_async(std::string_view session_name) noexcept;
+    [[nodiscard]] Status deactivate_session_async(std::string_view session_name,
+        std::string_view reason = {}) noexcept;
+    [[nodiscard]] Status request_sequence_reset_async(std::string_view session_name,
+        std::string_view reason = "admin sequence reset") noexcept;
     [[nodiscard]] Status validate() const noexcept;
     [[nodiscard]] Status run() noexcept;
     [[nodiscard]] Status start() noexcept;
