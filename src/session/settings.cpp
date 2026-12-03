@@ -459,6 +459,183 @@ struct TzifZone {
     return false;
 }
 
+struct LocalInterval {
+    std::int64_t start{};
+    std::int64_t end{};
+};
+
+void merge_local_intervals(std::vector<LocalInterval>& intervals) {
+    if (intervals.size() <= 1) return;
+    std::sort(intervals.begin(), intervals.end(), [](const LocalInterval& a, const LocalInterval& b) {
+        return a.start < b.start || (a.start == b.start && a.end < b.end);
+    });
+    std::size_t out = 0;
+    for (std::size_t i = 1; i < intervals.size(); ++i) {
+        if (intervals[i].start <= intervals[out].end) {
+            if (intervals[i].end > intervals[out].end) intervals[out].end = intervals[i].end;
+        } else {
+            intervals[++out] = intervals[i];
+        }
+    }
+    intervals.resize(out + 1);
+}
+
+// Finds the start offset in [0, period) immediately following the largest inactive gap
+// on a periodic ring (24h for daily chains, 7d for weekly chains).
+[[nodiscard]] std::int64_t find_periodic_cycle_origin(std::vector<LocalInterval>& unit_intervals,
+                                                      std::int64_t period) {
+    merge_local_intervals(unit_intervals);
+    if (unit_intervals.empty()) return 0;
+    if (unit_intervals.size() == 1 && unit_intervals[0].start <= 0 && unit_intervals[0].end >= period) {
+        return 0;
+    }
+    std::int64_t best_gap = -1;
+    std::int64_t best_origin = 0;
+    for (std::size_t i = 0; i < unit_intervals.size(); ++i) {
+        const std::size_t next = (i + 1) % unit_intervals.size();
+        const std::int64_t cur_end = unit_intervals[i].end;
+        const std::int64_t next_start =
+            unit_intervals[next].start + (next == 0 ? period : 0);
+        const std::int64_t gap = next_start - cur_end;
+        const std::int64_t origin = unit_intervals[next].start % period;
+        if (gap > best_gap || (gap == best_gap && origin < best_origin)) {
+            best_gap = gap;
+            best_origin = origin;
+        }
+    }
+    return best_origin;
+}
+
+[[nodiscard]] std::int64_t canonicalize_chained_local_start(
+    const std::vector<ScheduleWindow>& windows,
+    std::uint16_t group,
+    bool group_has_weekly,
+    std::int64_t local_sec,
+    std::int64_t fallback_local_start) noexcept {
+    // 1970-01-01 was Thursday (wday 4), so Sunday 00:00 of week 0 is -4 days.
+    constexpr std::int64_t kWeekEpochOffset = -4 * kSecondsPerDay;
+    try {
+        std::vector<LocalInterval> unit_intervals;
+        std::vector<LocalInterval> concrete;
+
+        if (group_has_weekly) {
+            const std::int64_t local_week = floor_div(local_sec - kWeekEpochOffset, kSecondsPerWeek);
+            for (const auto& w : windows) {
+                if (w.chain_group != group) continue;
+                if (w.is_weekly()) {
+                    const std::int64_t w_start =
+                        static_cast<std::int64_t>(w.start_weekday) * kSecondsPerDay + w.start_second;
+                    const std::int64_t w_end_raw =
+                        (static_cast<std::int64_t>(w.end_weekday) * kSecondsPerDay + w.end_second) %
+                        kSecondsPerWeek;
+                    const std::int64_t dur = (w_end_raw - w_start + kSecondsPerWeek) % kSecondsPerWeek;
+                    if (dur <= 0) continue;
+                    if (w_start + dur <= kSecondsPerWeek) {
+                        unit_intervals.push_back({w_start, w_start + dur});
+                    } else {
+                        unit_intervals.push_back({w_start, kSecondsPerWeek});
+                        unit_intervals.push_back({0, (w_start + dur) - kSecondsPerWeek});
+                    }
+                    for (std::int64_t wk = local_week - 2; wk <= local_week + 1; ++wk) {
+                        const std::int64_t base = kWeekEpochOffset + wk * kSecondsPerWeek + w_start;
+                        concrete.push_back({base, base + dur});
+                    }
+                } else {
+                    const std::int64_t dur = w.start_second < w.end_second
+                        ? static_cast<std::int64_t>(w.end_second - w.start_second)
+                        : static_cast<std::int64_t>(kSecondsPerDay - w.start_second + w.end_second);
+                    if (dur <= 0) continue;
+                    for (int wd = 0; wd < 7; ++wd) {
+                        if ((w.weekdays & static_cast<std::uint8_t>(1U << wd)) == 0) continue;
+                        const std::int64_t w_start =
+                            static_cast<std::int64_t>(wd) * kSecondsPerDay + w.start_second;
+                        if (w_start + dur <= kSecondsPerWeek) {
+                            unit_intervals.push_back({w_start, w_start + dur});
+                        } else {
+                            unit_intervals.push_back({w_start, kSecondsPerWeek});
+                            unit_intervals.push_back({0, (w_start + dur) - kSecondsPerWeek});
+                        }
+                        for (std::int64_t wk = local_week - 2; wk <= local_week + 1; ++wk) {
+                            const std::int64_t base = kWeekEpochOffset + wk * kSecondsPerWeek + w_start;
+                            concrete.push_back({base, base + dur});
+                        }
+                    }
+                }
+            }
+            merge_local_intervals(concrete);
+            const LocalInterval* matched = nullptr;
+            for (const auto& iv : concrete) {
+                if (local_sec >= iv.start && local_sec < iv.end) {
+                    matched = &iv;
+                    break;
+                }
+            }
+            if (matched == nullptr) return fallback_local_start;
+            if (matched->end - matched->start >= 2 * kSecondsPerWeek) {
+                return kWeekEpochOffset + local_week * kSecondsPerWeek;
+            }
+            const std::int64_t cycle_origin =
+                find_periodic_cycle_origin(unit_intervals, kSecondsPerWeek);
+            const std::int64_t target_cycle =
+                floor_div(matched->start - kWeekEpochOffset - cycle_origin, kSecondsPerWeek);
+            std::int64_t anchor = matched->start;
+            for (const auto& iv : concrete) {
+                const std::int64_t iv_cycle =
+                    floor_div(iv.start - kWeekEpochOffset - cycle_origin, kSecondsPerWeek);
+                if (iv_cycle == target_cycle && iv.start < anchor) {
+                    anchor = iv.start;
+                }
+            }
+            return anchor;
+        }
+
+        const std::int64_t local_day = floor_div(local_sec, kSecondsPerDay);
+        for (const auto& w : windows) {
+            if (w.chain_group != group || w.is_weekly()) continue;
+            const std::int64_t dur = w.start_second < w.end_second
+                ? static_cast<std::int64_t>(w.end_second - w.start_second)
+                : static_cast<std::int64_t>(kSecondsPerDay - w.start_second + w.end_second);
+            if (dur <= 0) continue;
+            if (w.start_second < w.end_second) {
+                unit_intervals.push_back({w.start_second, w.end_second});
+            } else {
+                unit_intervals.push_back({w.start_second, kSecondsPerDay});
+                unit_intervals.push_back({0, w.end_second});
+            }
+            for (std::int64_t day = local_day - 3; day <= local_day + 2; ++day) {
+                const int wday = weekday_from_days(day);
+                if ((w.weekdays & static_cast<std::uint8_t>(1U << wday)) == 0) continue;
+                const std::int64_t s = day * kSecondsPerDay + w.start_second;
+                concrete.push_back({s, s + dur});
+            }
+        }
+        merge_local_intervals(concrete);
+        const LocalInterval* matched = nullptr;
+        for (const auto& iv : concrete) {
+            if (local_sec >= iv.start && local_sec < iv.end) {
+                matched = &iv;
+                break;
+            }
+        }
+        if (matched == nullptr) return fallback_local_start;
+        if (matched->end - matched->start >= 4 * kSecondsPerDay) {
+            return local_day * kSecondsPerDay;
+        }
+        const std::int64_t cycle_origin =
+            find_periodic_cycle_origin(unit_intervals, kSecondsPerDay);
+        const std::int64_t target_day = floor_div(matched->start - cycle_origin, kSecondsPerDay);
+        std::int64_t anchor = matched->start;
+        for (const auto& iv : concrete) {
+            if (floor_div(iv.start - cycle_origin, kSecondsPerDay) == target_day && iv.start < anchor) {
+                anchor = iv.start;
+            }
+        }
+        return anchor;
+    } catch (...) {
+        return fallback_local_start;
+    }
+}
+
 bool plain(std::string_view value) noexcept {
     for (const unsigned char ch : value)
         if (ch < 0x20 || ch == 0x7f)
@@ -544,7 +721,8 @@ std::int64_t SessionSchedule::window_id(std::chrono::system_clock::time_point ti
     }
     if (!matched) return 0;
 
-    // Canonicalize chained segments sharing the same non-zero chain_group to a single logical window_id.
+    // Canonicalize chained segments sharing the same non-zero chain_group to a single logical window_id,
+    // merging contiguous cross-midnight / cross-week segments and anchoring by the true periodic cycle start.
     if (matched_group != 0 && !windows.empty()) {
         bool group_has_weekly = matched_weekly;
         for (const auto& w : windows) {
@@ -553,35 +731,8 @@ std::int64_t SessionSchedule::window_id(std::chrono::system_clock::time_point ti
                 break;
             }
         }
-        if (group_has_weekly) {
-            // Anchor weekly chained segments to the earliest weekly segment start in that week.
-            const std::int64_t start_day = floor_div(matched_local_start, kSecondsPerDay);
-            const int start_wday = weekday_from_days(start_day);
-            const std::int64_t week_sunday_day = start_day - start_wday;
-            std::int64_t earliest_week_offset = std::numeric_limits<std::int64_t>::max();
-            for (const auto& w : windows) {
-                if (w.chain_group != matched_group || !w.is_weekly()) continue;
-                const std::int64_t off =
-                    static_cast<std::int64_t>(w.start_weekday) * kSecondsPerDay + w.start_second;
-                if (off < earliest_week_offset) earliest_week_offset = off;
-            }
-            if (earliest_week_offset != std::numeric_limits<std::int64_t>::max()) {
-                matched_local_start = week_sunday_day * kSecondsPerDay + earliest_week_offset;
-            }
-        } else {
-            // Anchor intra-day chained segments (e.g. morning + afternoon) to the earliest segment on that day.
-            const std::int64_t start_day = floor_div(matched_local_start, kSecondsPerDay);
-            const int start_wday = weekday_from_days(start_day);
-            std::uint32_t earliest_sec = static_cast<std::uint32_t>(matched_local_start - start_day * kSecondsPerDay);
-            for (const auto& w : windows) {
-                if (w.chain_group != matched_group || w.is_weekly()) continue;
-                if ((w.weekdays & static_cast<std::uint8_t>(1U << start_wday)) != 0 &&
-                    w.start_second < earliest_sec) {
-                    earliest_sec = w.start_second;
-                }
-            }
-            matched_local_start = start_day * kSecondsPerDay + earliest_sec;
-        }
+        matched_local_start = canonicalize_chained_local_start(
+            windows, matched_group, group_has_weekly, local_sec, matched_local_start);
     }
 
     const std::int64_t start_utc = zone->local_to_utc(matched_local_start);

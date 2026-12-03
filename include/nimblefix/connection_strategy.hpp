@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -176,7 +177,8 @@ public:
                 : 0U);
         if (strategy_.backoff_multiplier > 1 && delay > 0) {
             const std::uint64_t cap = strategy_.max_backoff_ms != 0
-                ? strategy_.max_backoff_ms : delay;
+                ? static_cast<std::uint64_t>(strategy_.max_backoff_ms)
+                : static_cast<std::uint64_t>(std::numeric_limits<std::uint32_t>::max());
             for (std::uint32_t i = 0; i < completed_cycles && delay < cap; ++i) {
                 if (delay > cap / strategy_.backoff_multiplier) {
                     delay = cap;

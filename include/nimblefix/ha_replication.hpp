@@ -67,6 +67,7 @@ struct PrimaryReplicationStatus {
     std::uint64_t acked_completed_inbound_seq{0};
     RecordId acked_source_record_id{0};
     RecordId latest_source_record_id{0};
+    std::size_t tracked_inbound_dependencies{0};
     Status last_error{};
 };
 

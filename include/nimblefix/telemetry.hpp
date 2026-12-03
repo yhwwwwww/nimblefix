@@ -321,29 +321,76 @@ public:
         }
     }
 
-    // Registers a session slot once during startup (thread-safe across ShardedEngine shards).
+    // Registers a session slot (thread-safe across ShardedEngine shards).
+    // Reuses previously released slots before consuming new linear capacity.
     // Returns nullptr if capacity is exhausted.
     [[nodiscard]] TelemetrySessionSlot* register_session(
         std::string_view name, std::string_view local_comp_id, std::string_view remote_comp_id) noexcept {
         if (mapping_ == nullptr) return nullptr;
         std::lock_guard lock(alloc_mutex_);
         auto* hdr = header();
-        const std::size_t idx = hdr->active_sessions.load(std::memory_order_relaxed);
-        if (idx >= max_sessions_) return nullptr;
+        std::size_t idx = 0;
+        bool reused = false;
+        if (!free_slots_.empty()) {
+            idx = free_slots_.back();
+            free_slots_.pop_back();
+            reused = true;
+        } else {
+            idx = hdr->active_sessions.load(std::memory_order_relaxed);
+            if (idx >= max_sessions_) return nullptr;
+        }
         auto* slot = slot_at(idx);
+        slot->occupied.store(0, std::memory_order_release);
         new (slot) TelemetrySessionSlot{};
         copy_cstr(slot->name, sizeof(slot->name), name);
         copy_cstr(slot->local_comp_id, sizeof(slot->local_comp_id), local_comp_id);
         copy_cstr(slot->remote_comp_id, sizeof(slot->remote_comp_id), remote_comp_id);
         slot->occupied.store(1, std::memory_order_release);
-        hdr->active_sessions.store(static_cast<std::uint32_t>(idx + 1), std::memory_order_release);
+        if (!reused) {
+            hdr->active_sessions.store(static_cast<std::uint32_t>(idx + 1), std::memory_order_release);
+        }
         return slot;
+    }
+
+    // Phase 1 of slot teardown: immediately hide the retired session from TelemetryReader
+    // without recycling the slot yet (in-flight workers/peers may still hold the old pointer).
+    void retire_session(TelemetrySessionSlot* slot) noexcept {
+        if (mapping_ == nullptr || slot == nullptr) return;
+        const std::size_t idx = slot_index(slot);
+        if (idx >= max_sessions_) return;
+        slot->occupied.store(0, std::memory_order_release);
+    }
+
+    // Phase 2 of slot teardown: called once no writer/peer/worker holds a reference to `slot`.
+    // Marks the slot unoccupied and returns its index to the reusable free list.
+    void release_session(TelemetrySessionSlot* slot) noexcept {
+        if (mapping_ == nullptr || slot == nullptr) return;
+        std::lock_guard lock(alloc_mutex_);
+        const std::size_t idx = slot_index(slot);
+        if (idx >= max_sessions_) return;
+        slot->occupied.store(0, std::memory_order_release);
+        try {
+            if (std::find(free_slots_.begin(), free_slots_.end(), idx) == free_slots_.end()) {
+                free_slots_.push_back(idx);
+            }
+        } catch (...) {
+            // Slot stays safely unoccupied if vector growth fails.
+        }
     }
 
     [[nodiscard]] const std::filesystem::path& path() const noexcept { return path_; }
 
 private:
     TelemetryWriter() noexcept = default;
+
+    [[nodiscard]] std::size_t slot_index(const TelemetrySessionSlot* slot) const noexcept {
+        if (mapping_ == nullptr || slot == nullptr) return max_sessions_;
+        const auto* base = reinterpret_cast<const TelemetrySessionSlot*>(
+            static_cast<const char*>(mapping_) + sizeof(TelemetryHeader));
+        if (slot < base) return max_sessions_;
+        const auto diff = static_cast<std::size_t>(slot - base);
+        return diff < max_sessions_ ? diff : max_sessions_;
+    }
 
     static void copy_cstr(char* dst, std::size_t cap, std::string_view src) noexcept {
         if (cap == 0) return;
@@ -378,6 +425,7 @@ private:
     std::size_t mapped_bytes_{0};
     std::size_t max_sessions_{0};
     std::filesystem::path path_{};
+    std::vector<std::size_t> free_slots_{};
     std::mutex alloc_mutex_{};
 };
 

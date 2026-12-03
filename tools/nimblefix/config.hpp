@@ -61,4 +61,10 @@ struct ConfigLoadResult {
 [[nodiscard]] std::vector<ConfigDiagnostic> validate_config(const ConfigDocument &document) noexcept;
 [[nodiscard]] std::string diagnostics_json(const std::vector<ConfigDiagnostic> &diagnostics);
 
+// Centralized canonical effective-configuration signatures used by live `ctl reload`
+// so parser definitions and reload diffing stay co-located in config.{hpp,cpp}.
+[[nodiscard]] std::string config_initiator_signature(const InitiatorConfig &cfg);
+[[nodiscard]] std::string config_acceptor_signature(const AcceptorConfig &cfg);
+[[nodiscard]] std::string config_engine_listener_signature(const ConfigDocument &doc);
+
 } // namespace nimblefix

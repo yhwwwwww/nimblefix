@@ -10,6 +10,7 @@
 #include <fstream>
 #include <initializer_list>
 #include <limits>
+#include <map>
 #include <set>
 #include <sstream>
 #include <string_view>
@@ -1076,6 +1077,171 @@ std::string diagnostics_json(const std::vector<ConfigDiagnostic> &diagnostics) {
     }
     result.push_back(']');
     return result;
+}
+
+namespace {
+
+std::string canonical_tls_config(const TlsConfig &tls) {
+    std::string out;
+    out += tls.enabled ? "1" : "0";
+    out += '|'; out += tls.ca_file.string();
+    out += '|'; out += tls.certificate_file.string();
+    out += '|'; out += tls.private_key_file.string();
+    out += '|'; out += tls.server_name;
+    out += '|'; out += tls.require_client_certificate ? "1" : "0";
+    out += '|'; out += std::to_string(tls.minimum_version);
+    out += '|'; out += std::to_string(tls.handshake_timeout_ms);
+    out += '|'; out += std::to_string(tls.max_certificate_bytes);
+    return out;
+}
+
+std::string canonical_socket_options(const SocketOptions &so) {
+    return so.local_bind_ip + "|" + std::to_string(so.local_bind_port) + "|" +
+           std::to_string(so.so_busy_poll_us) + "|" + (so.tcp_quickack ? "1" : "0") + "|" +
+           std::to_string(so.send_buffer_bytes) + "|" + std::to_string(so.recv_buffer_bytes) + "|" +
+           (so.reuse_port ? "1" : "0");
+}
+
+std::string canonical_session_settings(const SessionSettings &s) {
+    std::string out;
+    auto push = [&](std::string_view v) {
+        out += std::to_string(v.size());
+        out.push_back(':');
+        out.append(v);
+        out.push_back('|');
+    };
+    push(begin_string(s.version));
+    push(s.qualifier);
+    push(s.default_appl_ver_id);
+    push(s.logon.username);
+    push(s.logon.password);
+    push(s.logon.request_sequence_reset ? "1" : "0");
+    out += std::to_string(s.logon.extra_fields.size()) + "#";
+    for (const auto &f : s.logon.extra_fields) {
+        push(std::to_string(f.tag));
+        push(f.value);
+        push(f.sensitive ? "1" : "0");
+    }
+    push(std::to_string(static_cast<unsigned>(s.authentication.method)));
+    push(s.authentication.username);
+    push(s.authentication.password);
+    push(s.authentication.require_tls ? "1" : "0");
+    push(s.schedule.enabled ? "1" : "0");
+    push(std::to_string(s.schedule.weekdays));
+    push(std::to_string(s.schedule.start_second_utc));
+    push(std::to_string(s.schedule.end_second_utc));
+    push(s.schedule.reset_on_schedule_boundary ? "1" : "0");
+    push(s.schedule.timezone);
+    out += std::to_string(s.schedule.windows.size()) + "#";
+    for (const auto &w : s.schedule.windows) {
+        out += std::to_string(w.weekdays) + "," + std::to_string(w.start_second) + "," +
+               std::to_string(w.end_second) + "," + std::to_string(static_cast<int>(w.start_weekday)) + "," +
+               std::to_string(static_cast<int>(w.end_weekday)) + "," + std::to_string(w.chain_group) + ";";
+    }
+    if (s.flow_control) {
+        const auto &fc = *s.flow_control;
+        out += "FC:" + std::to_string(fc.max_pending_messages) + "," + std::to_string(fc.max_pending_bytes) + "," +
+               std::to_string(fc.max_pending_inbound_messages) + "," + std::to_string(fc.max_pending_inbound_bytes) + "," +
+               std::to_string(fc.max_pending_age_ms) + "," + std::to_string(fc.max_delivery_age_ms) + "," +
+               std::to_string(fc.receive_pause_timeout_ms) + "," + std::to_string(fc.write_stall_ms) + "|";
+    } else {
+        out += "FC:none|";
+    }
+    out += (s.allow_sequence_reset ? "1" : "0");
+    out += (s.emit_last_processed_seq ? "1" : "0");
+    out += (s.check_sending_time ? "1" : "0");
+    out += "|" + std::to_string(s.max_sending_time_skew_ms) + "|" +
+           std::to_string(static_cast<unsigned>(s.timestamp_precision)) + "|" +
+           (s.verify_checksum ? "1" : "0") + "|" +
+           std::to_string(static_cast<unsigned>(s.unexpected_field_policy)) + "|";
+    push(s.schema != nullptr ? s.schema->fingerprint : std::string_view{"none"});
+    out += "WH:" + std::to_string(s.schema_wire_hints.length_data_pairs.size()) + "#";
+    for (const auto &pair : s.schema_wire_hints.length_data_pairs) {
+        out += std::to_string(pair.length_tag) + ":" + std::to_string(pair.data_tag) + ";";
+    }
+    return out;
+}
+
+} // namespace
+
+std::string config_initiator_signature(const InitiatorConfig &cfg) {
+    std::string out = "I|";
+    out += std::to_string(cfg.sender_comp_id.size()) + ":" + cfg.sender_comp_id + "|";
+    out += std::to_string(cfg.target_comp_id.size()) + ":" + cfg.target_comp_id + "|";
+    out += cfg.endpoint.host + ":" + std::to_string(cfg.endpoint.port) + "|";
+    out += std::to_string(cfg.endpoints.size()) + "#";
+    for (const auto &ep : cfg.endpoints) out += ep.host + ":" + std::to_string(ep.port) + ";";
+    const auto &cs = cfg.connection_strategy;
+    out += "|CS:" + std::to_string(static_cast<unsigned>(cs.policy)) + "," +
+           std::to_string(cs.initial_backoff_ms) + "," + std::to_string(cs.max_backoff_ms) + "," +
+           std::to_string(cs.backoff_multiplier) + "," + std::to_string(cs.max_retries) + "," +
+           (cs.reset_to_primary_on_success ? "1" : "0") + "," + (cs.immediate_failover ? "1" : "0") + "|";
+    out += canonical_socket_options(cfg.socket_options) + "|" + canonical_tls_config(cfg.tls) + "|" +
+           canonical_session_settings(cfg.settings);
+    return out;
+}
+
+std::string config_acceptor_signature(const AcceptorConfig &cfg) {
+    std::string out = "A|";
+    out += std::to_string(cfg.listener.size()) + ":" + cfg.listener + "|";
+    out += std::to_string(cfg.local_comp_id.size()) + ":" + cfg.local_comp_id + "|";
+    out += std::to_string(cfg.remote_comp_id.size()) + ":" + cfg.remote_comp_id + "|";
+    out += canonical_session_settings(cfg.settings);
+    return out;
+}
+
+std::string config_engine_listener_signature(const ConfigDocument &doc) {
+    std::string out;
+    const auto &e = doc.engine;
+    out += std::to_string(doc.version) + "|" + std::to_string(static_cast<unsigned>(doc.dispatch)) + "|" +
+           std::to_string(doc.shards) + "|" + (doc.isolate_handshakes ? "1" : "0") + "|" +
+           std::to_string(doc.handshake_cpu_core) + "|" + doc.control_socket.string() + "|";
+    for (int c : doc.cpu_cores) out += std::to_string(c) + ",";
+    out += "|ST:" + e.storage.directory.string() + "," + std::to_string(e.storage.journal_capacity_bytes) + "," +
+           std::to_string(e.storage.journal_max_records) + "," + std::to_string(e.storage.segment_bytes) + "," +
+           std::to_string(e.storage.max_segments) + "," + std::to_string(e.storage.retain_outbound_messages) + "," +
+           (e.storage.async_maintenance ? "1" : "0");
+    out += "|EN:" + std::to_string(e.heartbeat_ms) + "," + std::to_string(e.connect_timeout_ms) + "," +
+           std::to_string(e.reconnect_delay_ms) + "," + std::to_string(e.logon_timeout_ms) + "," +
+           std::to_string(e.write_stall_ms) + "," + std::to_string(e.logout_timeout_ms) + "," +
+           std::to_string(e.max_pending_age_ms) + "," + std::to_string(e.max_frame_bytes) + "," +
+           std::to_string(e.max_sessions) + "," + std::to_string(e.max_pending_connections) + "," +
+           std::to_string(e.max_pending_messages) + "," + std::to_string(e.max_pending_bytes) + "," +
+           std::to_string(e.max_pending_inbound_messages) + "," + std::to_string(e.max_pending_inbound_bytes) + "," +
+           std::to_string(e.max_pending_sender_messages) + "," + std::to_string(e.max_pending_sender_bytes) + "," +
+           std::to_string(e.sender_receipt_capacity) + "," + std::to_string(e.max_producer_lanes_per_session) + "," +
+           std::to_string(e.diagnostic_capacity) + "," +
+           std::to_string(e.cpu_core) + "," + e.telemetry_path.string() + "," +
+           (e.telemetry_stage_probes ? "1" : "0");
+    out += "|Q:" + std::to_string(e.queued.worker_threads) + "," +
+           std::to_string(e.queued.max_pending_callbacks) + "," +
+           std::to_string(e.queued.max_pending_callback_bytes) + "," +
+           std::to_string(static_cast<unsigned>(e.queued.delivery_strategy));
+    const auto &td = e.io_backend.tcpdirect_config;
+    out += "|IO:" + std::to_string(static_cast<unsigned>(e.io_backend.kind)) + "," +
+           std::to_string(static_cast<unsigned>(e.io_backend.idle_strategy)) + "," +
+           std::to_string(e.io_backend.idle_spin_iterations) + "," +
+           std::to_string(e.io_backend.idle_yield_iterations) + "," +
+           td.interface + "," + std::to_string(static_cast<unsigned>(td.ctpio_mode)) + "," +
+           std::to_string(td.rx_ring_max) + "," + std::to_string(td.tx_ring_max) + "," +
+           std::to_string(td.max_tcp_endpoints) + "," + std::to_string(td.alt_count) + "," +
+           std::to_string(td.reactor_spin_count) + "," + (td.tcp_delayed_ack ? "1" : "0") + "," +
+           (td.rx_timestamping ? "1" : "0") + "," + (td.tx_timestamping ? "1" : "0");
+    std::map<std::string, std::string> lmap;
+    for (const auto &l : doc.listeners) {
+        std::string ls = l.endpoint.host + ":" + std::to_string(l.endpoint.port) + "|" +
+                         std::to_string(l.backlog) + "|" +
+                         canonical_tls_config(l.tls) + "|" + canonical_socket_options(l.socket_options) + "|" +
+                         std::to_string(l.accept_filter.max_connections_per_sec) + "," +
+                         std::to_string(l.accept_filter.burst_size) + "," +
+                         std::to_string(l.accept_filter.per_ip_max_connections_per_sec) + "," +
+                         std::to_string(l.accept_filter.per_ip_burst_size) + "|";
+        for (const auto &ip : l.accept_filter.ip_allowlist) ls += ip + ",";
+        lmap[l.name] = std::move(ls);
+    }
+    out += "|L:" + std::to_string(lmap.size()) + "#";
+    for (const auto &[k, v] : lmap) out += k + "=" + v + ";";
+    return out;
 }
 
 } // namespace nimblefix

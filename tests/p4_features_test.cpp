@@ -1,10 +1,13 @@
+#include <nimblefix/connection_strategy.hpp>
 #include <nimblefix/engine.hpp>
 #include <nimblefix/fix44_sample.hpp>
 #include <nimblefix/settings.hpp>
 #include <nimblefix/sharded_engine.hpp>
+#include <nimblefix/telemetry.hpp>
 
 #include <atomic>
 #include <chrono>
+#include <future>
 #include <cstdlib>
 #include <filesystem>
 #include <iostream>
@@ -751,6 +754,349 @@ void test_review_r1_r6_r7_r8_regressions() {
     if (g_failures == 0) std::cout << "[PASS] review regressions R1 (369), R6 (Queued hints/checksum), R7 (Sharded race), R8 (Queued remove leak)\n";
 }
 
+// ---------------------------------------------------------------------------
+// 6. Second-pass review regressions (2026-12-03):
+//    - R1: Inline callback reentrancy (remove_session in on_session_active & on_message,
+//          add_acceptor rejection in callback, other sessions keep working, zero UAF)
+//    - R2: Cross-midnight & cross-week chained SessionSchedule windows
+//    - R3: Telemetry slot recycling across >64 dynamic session replacements + late-write safety
+//    - R4: FailoverController uncapped exponential backoff (max_backoff_ms=0) & overflow saturation
+// ---------------------------------------------------------------------------
+void test_second_review_regressions() {
+    // R1: Inline on_session_active & on_message self-removal without UAF while peer session keeps running.
+    {
+        TempDir dir_srv, dir_cli;
+        nf::EngineConfig scfg{}, ccfg{};
+        scfg.storage.directory = dir_srv.path;
+        ccfg.storage.directory = dir_cli.path;
+        auto server = nf::Engine<fix::Schema, nf::Inline>::create(scfg).value();
+        auto client = nf::Engine<fix::Schema, nf::Inline>::create(ccfg).value();
+
+        std::atomic<int> s1_active_removed{0};
+        std::atomic<int> s2_orders{0};
+        std::atomic<int> s3_msg_removed{0};
+        std::atomic<int> reentrant_add_rejected{0};
+        std::atomic<int> cli_reports{0};
+
+        CHECK(server.on_session_active([&](nf::SessionContext& ctx) {
+            if (ctx.session_name() == "s1_act") {
+                // Structural addition inside an Inline callback must be rejected cleanly.
+                const auto add_res = server.add_acceptor({"bad_reentrant", "L", "GW", "X"});
+                if (!add_res.ok() && add_res.status().code == nf::ErrorCode::not_ready) {
+                    reentrant_add_rejected.fetch_add(1, std::memory_order_relaxed);
+                }
+                const auto st = server.remove_session("s1_act");
+                if (st.ok()) s1_active_removed.fetch_add(1, std::memory_order_relaxed);
+                return st;
+            }
+            return nf::Status::success();
+        }).ok());
+
+        CHECK(server.on<fix::NewOrderSingle>([&](nf::SessionContext& ctx, const fix::NewOrderSingleView& req) {
+            if (ctx.session_name() == "s3_msg") {
+                const auto st = server.remove_session("s3_msg");
+                if (st.ok()) s3_msg_removed.fetch_add(1, std::memory_order_relaxed);
+                return st;
+            }
+            s2_orders.fetch_add(1, std::memory_order_relaxed);
+            return ctx.send_stream<fix::ExecutionReport>([&](auto& w) {
+                w.order_id("KEEP-1").exec_id("EX-K1").cl_ord_id(req.cl_ord_id().value())
+                 .exec_type('0').ord_status('0').symbol("MSFT").side('1')
+                 .leaves_qty(nf::Decimal{10, 0}).cum_qty(nf::Decimal{0, 0}).avg_px(nf::Decimal{0, 0});
+            }).status();
+        }).ok());
+
+        CHECK(client.on<fix::ExecutionReport>([&](nf::SessionContext&, const fix::ExecutionReportView&) {
+            cli_reports.fetch_add(1, std::memory_order_relaxed);
+            return nf::Status::success();
+        }).ok());
+
+        CHECK(server.add_listener({"L", {"127.0.0.1", 0}}).ok());
+        CHECK(server.add_acceptor({"s1_act", "L", "GW", "C1"}).ok());
+        CHECK(server.add_acceptor({"s2_keep", "L", "GW", "C2"}).ok());
+        CHECK(server.add_acceptor({"s3_msg", "L", "GW", "C3"}).ok());
+
+        std::thread st([&] { (void)server.run(); });
+        const std::uint16_t port = wait_listener_port(server, "L");
+        CHECK(port != 0);
+        while (!server.running()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+
+        CHECK(client.add_initiator({"c1", "C1", "GW", {"127.0.0.1", port}}).ok());
+        auto c2_h = client.add_initiator({"c2", "C2", "GW", {"127.0.0.1", port}});
+        auto c3_h = client.add_initiator({"c3", "C3", "GW", {"127.0.0.1", port}});
+        CHECK(c2_h.ok() && c3_h.ok());
+
+        std::thread ct([&] { (void)client.run(); });
+        {
+            const auto d = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            while (s1_active_removed.load() < 1 && std::chrono::steady_clock::now() < d)
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        CHECK(s1_active_removed.load() == 1);
+        CHECK(reentrant_add_rejected.load() == 1);
+        CHECK(server.snapshot("s1_act").status().code == nf::ErrorCode::invalid_value);
+
+        // s3_msg removes itself inside on<NewOrderSingle> callback.
+        CHECK(wait_state(client, "c3", nf::SessionState::active));
+        CHECK(c3_h.value().sender<fix::Schema>().send_stream<fix::NewOrderSingle>([](auto& w) {
+            w.cl_ord_id("RM-MSG-1").symbol("AAPL").side('1')
+             .transact_time("20261203-14:00:00.000").order_qty(nf::Decimal{5, 0}).ord_type('1');
+        }).ok());
+        {
+            const auto d = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            while (s3_msg_removed.load() < 1 && std::chrono::steady_clock::now() < d)
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        CHECK(s3_msg_removed.load() == 1);
+        CHECK(server.snapshot("s3_msg").status().code == nf::ErrorCode::invalid_value);
+
+        // s2_keep continues processing orders cleanly after both self-removals!
+        CHECK(wait_state(client, "c2", nf::SessionState::active));
+        CHECK(c2_h.value().sender<fix::Schema>().send_stream<fix::NewOrderSingle>([](auto& w) {
+            w.cl_ord_id("KEEP-ORD-1").symbol("MSFT").side('1')
+             .transact_time("20261203-14:00:00.000").order_qty(nf::Decimal{10, 0}).ord_type('1');
+        }).ok());
+        {
+            const auto d = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            while (cli_reports.load() < 1 && std::chrono::steady_clock::now() < d)
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        CHECK(s2_orders.load() == 1 && cli_reports.load() == 1);
+
+        client.request_stop();
+        server.request_stop();
+        ct.join();
+        st.join();
+    }
+
+    // R2: Cross-midnight contiguous & gapped chained daily windows, plus cross-week Sat->Sun chained weekly windows.
+    {
+        nf::SessionSchedule cont{};
+        cont.enabled = true;
+        cont.timezone = "UTC";
+        cont.windows = {
+            nf::ScheduleWindow::daily(nf::all_weekdays_mask, 22U * 3600U, 24U * 3600U, 1),
+            nf::ScheduleWindow::daily(nf::all_weekdays_mask, 0U, 2U * 3600U, 1),
+        };
+        CHECK(cont.validate().ok());
+        const auto d3_23 = cont.window_id(utc_tp(2026, 12, 3, 23, 0, 0));
+        const auto d4_01 = cont.window_id(utc_tp(2026, 12, 4, 1, 0, 0));
+        const auto d4_12 = cont.window_id(utc_tp(2026, 12, 4, 12, 0, 0));
+        const auto d4_23 = cont.window_id(utc_tp(2026, 12, 4, 23, 0, 0));
+        CHECK(d3_23 != 0 && d3_23 == d4_01);
+        CHECK(d4_12 == 0);
+        CHECK(d4_23 != 0 && d4_23 != d3_23);
+
+        // Cross-midnight with 1-hour midnight maintenance break.
+        nf::SessionSchedule gapped{};
+        gapped.enabled = true;
+        gapped.timezone = "UTC";
+        gapped.windows = {
+            nf::ScheduleWindow::daily(nf::all_weekdays_mask, 22U * 3600U, 23U * 3600U + 30U * 60U, 1),
+            nf::ScheduleWindow::daily(nf::all_weekdays_mask, 30U * 60U, 2U * 3600U, 1),
+        };
+        CHECK(gapped.validate().ok());
+        const auto g3_23 = gapped.window_id(utc_tp(2026, 12, 3, 23, 0, 0));
+        const auto g4_00 = gapped.window_id(utc_tp(2026, 12, 4, 0, 0, 0));
+        const auto g4_01 = gapped.window_id(utc_tp(2026, 12, 4, 1, 0, 0));
+        const auto g4_23 = gapped.window_id(utc_tp(2026, 12, 4, 23, 0, 0));
+        CHECK(g3_23 != 0 && g4_00 == 0 && g4_01 == g3_23 && g4_23 != g3_23);
+
+        // Cross-week Sat -> Sun chained weekly (2026-12-05 is Saturday, 2026-12-06 is Sunday).
+        nf::SessionSchedule xwk{};
+        xwk.enabled = true;
+        xwk.timezone = "UTC";
+        xwk.windows = {
+            nf::ScheduleWindow::weekly(6, 22U * 3600U, 0, 21U * 3600U, 7),
+            nf::ScheduleWindow::weekly(0, 22U * 3600U, 1, 21U * 3600U, 7),
+        };
+        CHECK(xwk.validate().ok());
+        const auto sat_23 = xwk.window_id(utc_tp(2026, 12, 5, 23, 0, 0));
+        const auto sun_10 = xwk.window_id(utc_tp(2026, 12, 6, 10, 0, 0));
+        const auto sun_2130 = xwk.window_id(utc_tp(2026, 12, 6, 21, 30, 0));
+        const auto mon_10 = xwk.window_id(utc_tp(2026, 12, 7, 10, 0, 0));
+        const auto next_sat_23 = xwk.window_id(utc_tp(2026, 12, 12, 23, 0, 0));
+        CHECK(sat_23 != 0 && sun_10 == sat_23 && sun_2130 == 0 && mon_10 == sat_23);
+        CHECK(next_sat_23 != 0 && next_sat_23 != sat_23);
+    }
+
+    // R3: Telemetry slots are recycled safely across >64 dynamic session replacements (max_sessions=1).
+    {
+        TempDir dir;
+        const auto tel_path = std::filesystem::path(dir.path) / "dyn.nfxt";
+        nf::EngineConfig cfg{};
+        cfg.storage.directory = dir.path;
+        cfg.max_sessions = 1;
+        cfg.telemetry_path = tel_path;
+        auto eng = nf::Engine<fix::Schema, nf::Inline>::create(cfg).value();
+        CHECK(eng.add_listener({"L", {"127.0.0.1", 0}}).ok());
+        CHECK(eng.add_acceptor({"old", "L", "GW", "C0"}).ok());
+
+        std::thread t([&] { (void)eng.run(); });
+        CHECK(wait_listener_port(eng, "L") != 0);
+        while (!eng.running()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+
+        std::string cur = "old";
+        for (int i = 1; i <= 80; ++i) {
+            CHECK(eng.remove_session(cur).ok());
+            cur = "dyn-" + std::to_string(i);
+            CHECK(eng.add_acceptor({cur, "L", "GW", "C" + std::to_string(i)}).ok());
+        }
+
+        auto reader = nf::TelemetryReader::open(tel_path);
+        CHECK(reader.ok());
+        const auto snaps = reader.value().read_all();
+        CHECK(snaps.size() == 1);
+        CHECK(snaps.size() == 1 && snaps[0].name == "dyn-80");
+
+        eng.request_stop();
+        t.join();
+    }
+
+    // R3 (Queued late-write safety): retired session's in-flight worker callback does not corrupt a new session's telemetry slot,
+    // and its slot is returned to the free pool once the callback finishes.
+    {
+        TempDir dir;
+        const auto tel_path = std::filesystem::path(dir.path) / "queued_dyn.nfxt";
+        nf::EngineConfig srv_cfg{};
+        srv_cfg.storage.directory = dir.path;
+        srv_cfg.max_sessions = 2;
+        srv_cfg.telemetry_path = tel_path;
+        auto srv = nf::Engine<fix::Schema, nf::Queued>::create(srv_cfg).value();
+        CHECK(srv.add_listener({"L", {"127.0.0.1", 0}}).ok());
+        CHECK(srv.add_acceptor({"old", "L", "GW", "C0"}).ok());
+
+        std::promise<void> in_cb;
+        std::promise<void> release_cb;
+        auto release_fut = release_cb.get_future().share();
+        std::atomic<bool> signaled{false};
+        CHECK(srv.on_session_active([&](nf::SessionContext& s) -> nf::Status {
+            if (s.session_name() == "old" && !signaled.exchange(true)) {
+                in_cb.set_value();
+                release_fut.wait();
+            }
+            return nf::Status::success();
+        }).ok());
+
+        std::thread srv_t([&] { (void)srv.run(); });
+        const auto port = wait_listener_port(srv, "L");
+        CHECK(port != 0);
+
+        TempDir cdir;
+        nf::EngineConfig cli_cfg{};
+        cli_cfg.storage.directory = cdir.path;
+        auto cli = nf::Engine<fix::Schema, nf::Inline>::create(cli_cfg).value();
+        CHECK(cli.add_initiator({"c0", "C0", "GW", {"127.0.0.1", port}}).ok());
+        std::thread cli_t([&] { (void)cli.run(); });
+
+        CHECK(in_cb.get_future().wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+
+        // Remove "old" while its Queued callback still holds SessionControl; "old" must vanish from telemetry immediately.
+        CHECK(srv.remove_session("old").ok());
+        CHECK(srv.add_acceptor({"fresh", "L", "GW", "C1"}).ok());
+        auto reader = nf::TelemetryReader::open(tel_path);
+        CHECK(reader.ok());
+        {
+            const auto snaps = reader.value().read_all();
+            CHECK(snaps.size() == 1);
+            CHECK(snaps.size() == 1 && snaps[0].name == "fresh");
+        }
+
+        // Release "old"'s in-flight callback so its SessionControl destructs and returns slot 0 to the free list.
+        release_cb.set_value();
+        bool reused_ok = false;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (std::chrono::steady_clock::now() < deadline) {
+            CHECK(srv.add_acceptor({"reused", "L", "GW", "C2"}).ok());
+            const auto snaps = reader.value().read_all();
+            if (snaps.size() == 2) {
+                reused_ok = true;
+                break;
+            }
+            CHECK(srv.remove_session("reused").ok());
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        CHECK(reused_ok);
+        {
+            const auto snaps = reader.value().read_all();
+            CHECK(snaps.size() == 2);
+            bool saw_fresh = false, saw_reused = false;
+            for (const auto& s : snaps) {
+                if (s.name == "fresh") {
+                    saw_fresh = true;
+                    CHECK(s.inbound_frames == 0 && s.outbound_frames == 0);
+                } else if (s.name == "reused") {
+                    saw_reused = true;
+                }
+            }
+            CHECK(saw_fresh && saw_reused);
+        }
+
+        cli.request_stop();
+        srv.request_stop();
+        cli_t.join();
+        srv_t.join();
+    }
+
+    // R4: FailoverController uncapped exponential backoff (max_backoff_ms=0), capped, constant, round-robin, & saturation.
+    {
+        nf::detail::FailoverController uncapped;
+        nf::ConnectionStrategy st{};
+        st.initial_backoff_ms = 100;
+        st.max_backoff_ms = 0;
+        st.backoff_multiplier = 2;
+        uncapped.configure({{"127.0.0.1", 9000}}, st, 250);
+        CHECK(uncapped.on_failure_or_disconnect(1000, false) == 100);
+        CHECK(uncapped.on_failure_or_disconnect(1100, false) == 200);
+        CHECK(uncapped.on_failure_or_disconnect(1300, false) == 400);
+        CHECK(uncapped.on_failure_or_disconnect(1700, false) == 800);
+
+        nf::detail::FailoverController capped;
+        st.max_backoff_ms = 350;
+        capped.configure({{"127.0.0.1", 9000}}, st, 250);
+        CHECK(capped.on_failure_or_disconnect(1000, false) == 100);
+        CHECK(capped.on_failure_or_disconnect(1100, false) == 200);
+        CHECK(capped.on_failure_or_disconnect(1300, false) == 350);
+        CHECK(capped.on_failure_or_disconnect(1650, false) == 350);
+
+        nf::detail::FailoverController constant;
+        st.max_backoff_ms = 0;
+        st.backoff_multiplier = 1;
+        constant.configure({{"127.0.0.1", 9000}}, st, 250);
+        CHECK(constant.on_failure_or_disconnect(1000, false) == 100);
+        CHECK(constant.on_failure_or_disconnect(1100, false) == 100);
+
+        // Multi-endpoint round-robin with immediate failover and uncapped exponential backoff across cycles.
+        nf::detail::FailoverController rr;
+        st = nf::ConnectionStrategy::round_robin(100, 0, 2, 0, true);
+        rr.configure({{"127.0.0.1", 9001}, {"127.0.0.1", 9002}}, st, 250);
+        CHECK(rr.current_endpoint().port == 9001);
+        CHECK(rr.on_failure_or_disconnect(1000, false) == 0);
+        CHECK(rr.current_endpoint().port == 9002);
+        CHECK(rr.on_failure_or_disconnect(1000, false) == 100);
+        CHECK(rr.current_endpoint().port == 9001);
+        CHECK(rr.on_failure_or_disconnect(1100, false) == 0);
+        CHECK(rr.current_endpoint().port == 9002);
+        CHECK(rr.on_failure_or_disconnect(1100, false) == 200);
+        CHECK(rr.current_endpoint().port == 9001);
+        CHECK(rr.on_failure_or_disconnect(1300, false) == 0);
+        CHECK(rr.current_endpoint().port == 9002);
+        CHECK(rr.on_failure_or_disconnect(1300, false) == 400);
+
+        // Overflow saturation near uint32_t::max().
+        nf::detail::FailoverController sat;
+        st = nf::ConnectionStrategy{};
+        st.initial_backoff_ms = 1'000'000'000U;
+        st.max_backoff_ms = 0;
+        st.backoff_multiplier = 10;
+        sat.configure({{"127.0.0.1", 9000}}, st, 250);
+        CHECK(sat.on_failure_or_disconnect(1000, false) == 1'000'000'000U);
+        CHECK(sat.on_failure_or_disconnect(2000, false) == std::numeric_limits<std::uint32_t>::max());
+    }
+
+    if (g_failures == 0) std::cout << "[PASS] second review regressions R1 (Inline self-remove), R2 (cross-midnight/week chain), R3 (telemetry slot recycle), R4 (uncapped backoff)\n";
+}
+
 } // namespace
 
 int main() {
@@ -759,5 +1105,6 @@ int main() {
     test_dynamic_session_lifecycle_engine();
     test_sharded_handshake_isolation_and_dynamic_sessions();
     test_review_r1_r6_r7_r8_regressions();
+    test_second_review_regressions();
     return g_failures == 0 ? 0 : 1;
 }

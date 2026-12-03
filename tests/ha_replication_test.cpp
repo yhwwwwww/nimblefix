@@ -616,6 +616,94 @@ void test_barrier_and_fence_contract() {
     primary.stop();
 }
 
+// ---------------------------------------------------------------------------
+// 6. R5 (2026-12-03 review): Primary inbound_id_to_seq map stays bounded over
+//    a single persistent connection and single epoch across many rotations.
+// ---------------------------------------------------------------------------
+void test_primary_dependency_map_bounded() {
+    TempDir dir("pmap");
+    const std::string key = ha::session_key(nf::FixVersion::fix44, "PMAP", "PEER");
+    const auto p_path = dir.path / "primary" / "session.nfxj";
+    const auto s_path = dir.path / "standby" / "session.nfxj";
+    const std::string p_str = p_path.string();
+
+    nf::JournalConfig jcfg{};
+    jcfg.path = p_str;
+    jcfg.session_key = key;
+    jcfg.capacity_bytes = 64 * 1024;
+    jcfg.segment_bytes = 8 * 1024;
+    jcfg.max_records = 4096;
+    auto p_journal = nf::Journal::open(jcfg).value();
+
+    ha::PrimaryReplicationConfig prcfg{};
+    prcfg.journal_path = p_path;
+    prcfg.session_key = key;
+    prcfg.bind_host = "127.0.0.1";
+    prcfg.poll_interval_ms = 1;
+    auto primary = ha::JournalReplicationPrimary::start(prcfg).value();
+
+    ha::StandbyReplicationConfig srcfg{};
+    srcfg.journal_path = s_path;
+    srcfg.session_key = key;
+    srcfg.primary_endpoint = primary.bound_endpoint();
+    srcfg.capacity_bytes = jcfg.capacity_bytes;
+    srcfg.segment_bytes = jcfg.segment_bytes;
+    srcfg.max_records = jcfg.max_records;
+    auto standby = ha::JournalReplicationStandby::start(srcfg).value();
+    CHECK(wait_until([&] { return standby.status().connected; }, std::chrono::milliseconds(3000)));
+
+    // Stream 160 inbound + outbound(with dependency) + delivery cycles across many
+    // 8 KiB segment rotations on a single persistent connection and single epoch.
+    std::uint64_t in_seq = 1;
+    std::uint64_t out_seq = 1;
+    for (int i = 0; i < 160; ++i) {
+        auto in_r = p_journal.append(nf::RecordKind::inbound, in_seq, 0, 0, make_dummy_frame("IN-" + std::to_string(i), in_seq));
+        CHECK(in_r.ok());
+        if (!in_r.ok()) break;
+        auto out_r = p_journal.append(nf::RecordKind::outbound, out_seq, out_seq, in_r.value().id,
+                                      make_dummy_frame("OUT-" + std::to_string(i), out_seq));
+        CHECK(out_r.ok());
+        if (!out_r.ok()) break;
+        auto del_r = p_journal.append(nf::RecordKind::delivery, in_seq, 0, in_r.value().id, {});
+        CHECK(del_r.ok());
+        if (!del_r.ok()) break;
+        ++in_seq;
+        ++out_seq;
+
+        const std::uint64_t out_floor = out_seq > 8 ? out_seq - 8 : 1;
+        CHECK(primary.wait_replicated_record(del_r.value().id, 3000).ok());
+        CHECK(p_journal.set_retention_floor(out_floor, in_r.value().id).ok());
+        if (p_journal.needs_maintenance()) {
+            CHECK(p_journal.poll_maintenance().ok());
+        }
+    }
+    CHECK(p_journal.flush_maintenance().ok());
+    CHECK(primary.wait_caught_up(5000).ok());
+    {
+        const auto pst = primary.status();
+        CHECK(pst.acked_inbound_seq == in_seq - 1);
+        CHECK(pst.tracked_inbound_dependencies == 0);
+    }
+
+    // Verify in-flight (undelivered) inbound dependency is still tracked until its delivery arrives.
+    auto pending_in = p_journal.append(nf::RecordKind::inbound, in_seq, 0, 0, make_dummy_frame("PEND", in_seq));
+    CHECK(pending_in.ok());
+    CHECK(primary.wait_replicated_record(pending_in.value().id, 3000).ok());
+    CHECK(primary.status().tracked_inbound_dependencies == 1);
+    auto pending_out = p_journal.append(nf::RecordKind::outbound, out_seq, out_seq, pending_in.value().id,
+                                        make_dummy_frame("PEND-OUT", out_seq));
+    CHECK(pending_out.ok());
+    auto pending_del = p_journal.append(nf::RecordKind::delivery, in_seq, 0, pending_in.value().id, {});
+    CHECK(pending_del.ok());
+    CHECK(primary.wait_caught_up(5000).ok());
+    CHECK(primary.status().tracked_inbound_dependencies == 0);
+    CHECK(standby.status().next_inbound_seq == in_seq + 1);
+    CHECK(standby.status().next_outbound_seq == out_seq + 1);
+
+    standby.stop();
+    primary.stop();
+}
+
 } // namespace
 
 int main() {
@@ -624,6 +712,7 @@ int main() {
     test_live_fix_failover_and_symmetric_failback();
     test_bounded_retention_sync();
     test_barrier_and_fence_contract();
+    test_primary_dependency_map_bounded();
 
     if (g_failures != 0) {
         std::cerr << "HA replication tests failed with " << g_failures << " failure(s)\n";
