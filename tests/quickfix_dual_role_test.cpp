@@ -16,7 +16,7 @@
 #include <quickfix/FileStore.h>
 #include <quickfix/Session.h>
 #include <quickfix/SessionSettings.h>
-#include <quickfix/SocketAcceptor.h>
+#include <quickfix/ThreadedSocketAcceptor.h>
 #include <quickfix/fix44/ExecutionReport.h>
 #include <arpa/inet.h>
 #include <sys/socket.h>
@@ -71,7 +71,7 @@ bool exchange(const std::filesystem::path& root, const std::string& dictionary, 
     Peer peer{identifier};
     std::unique_ptr<FIX::SessionSettings> settings;
     std::unique_ptr<FIX::FileStoreFactory> stores;
-    std::unique_ptr<FIX::SocketAcceptor> server_ptr;
+    std::unique_ptr<FIX::ThreadedSocketAcceptor> server_ptr;
     std::uint16_t port = 0;
     for (int attempt = 0; attempt < 8; ++attempt) {
         const auto requested_port = available_port();
@@ -85,16 +85,13 @@ bool exchange(const std::filesystem::path& root, const std::string& dictionary, 
         try {
             auto s = std::make_unique<FIX::SessionSettings>(input);
             auto f = std::make_unique<FIX::FileStoreFactory>(*s);
-            auto acc = std::make_unique<FIX::SocketAcceptor>(peer, *f, *s);
+            auto acc = std::make_unique<FIX::ThreadedSocketAcceptor>(peer, *f, *s);
             acc->start();
-            if (!acc->sessionToPort().empty()) {
-                port = acc->sessionToPort().begin()->second;
-                settings = std::move(s);
-                stores = std::move(f);
-                server_ptr = std::move(acc);
-                break;
-            }
-            acc->stop();
+            port = requested_port;
+            settings = std::move(s);
+            stores = std::move(f);
+            server_ptr = std::move(acc);
+            break;
         } catch (...) {
             // Ephemeral port may be grabbed by a concurrent test process; retry with a fresh port.
         }

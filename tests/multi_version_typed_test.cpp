@@ -493,7 +493,8 @@ void test_fixt11_fix50sp2_end_to_end() {
     CHECK(send_res.ok());
     CHECK(wait_until([&] {
         (void)di.poll_once();
-        return di.handler().er_count == 1;
+        return di.handler().er_count == 1 &&
+               orders_handled.load(std::memory_order_acquire) == 1;
     }));
     CHECK(orders_handled.load(std::memory_order_acquire) == 1);
     CHECK(observed_appl_ver == nf::appl_ver_id::fix50sp2);

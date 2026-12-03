@@ -515,6 +515,7 @@ struct EngineRuntime::Impl {
         std::uint64_t uring_tx_submit_ns{};
         bool uring_rx_in_flight{};
         bool uring_tx_in_flight{};
+        bool uring_rx_eof_pending{};
         bool telemetry_probes{};
         const RegisteredMessageHandler* last_validated_handler{};
 

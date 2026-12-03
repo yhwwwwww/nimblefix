@@ -93,6 +93,7 @@ void EngineRuntime::Impl::cancel_peer_proactor(Peer& peer) noexcept {
     peer.uring_tx_size = 0;
     peer.uring_tx_offset = 0;
     peer.uring_tx_submit_ns = 0;
+    peer.uring_rx_eof_pending = false;
 }
 void EngineRuntime::Impl::close_pending(Pending& item) noexcept {
     const bool had_poll = item.io_tag.poll_armed;
@@ -1754,6 +1755,14 @@ void EngineRuntime::Impl::handle_proactor_recv(Peer& peer, std::int32_t res, std
     peer.uring_rx_in_flight = false;
     if (peer.closed || peer.connection != Connection::connected || !peer.driver) return;
     if (res == 0) {
+        // Under io_uring, a peer that receives our Logout reply and immediately
+        // closes its socket can produce the RX EOF CQE before our in-flight
+        // Logout SEND CQE is processed. Defer EOF until the in-flight SEND CQE
+        // commits so SessionState::closed is observed cleanly.
+        if (peer.uring_tx_in_flight) {
+            peer.uring_rx_eof_pending = true;
+            return;
+        }
         if (peer_waiting_graceful_callback(peer)) {
             detach_closed_transport(peer);
             return;
@@ -1881,6 +1890,16 @@ void EngineRuntime::Impl::handle_proactor_send(Peer& peer, std::int32_t res, std
     peer.uring_tx_offset = 0;
     if (peer.session) peer.session->sender->unblock_commands();
     if (peer.driver->should_close()) {
+        peer.uring_rx_eof_pending = false;
+        if (peer_waiting_graceful_callback(peer)) {
+            detach_closed_transport(peer);
+            return;
+        }
+        drop_peer(peer, Status{ErrorCode::connection_closed}, now, false);
+        return;
+    }
+    if (peer.uring_rx_eof_pending) {
+        peer.uring_rx_eof_pending = false;
         if (peer_waiting_graceful_callback(peer)) {
             detach_closed_transport(peer);
             return;
