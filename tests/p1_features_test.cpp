@@ -469,7 +469,11 @@ void test_schedule_window_id_and_boundary_auto_reset() {
             auto m = nf::message<"D">().set<11>(id).set<55>("AAPL");
             CHECK(init_h.value().sender().send(m).ok());
         }
-        CHECK(wait_until([&] { return srv_msgs.load(std::memory_order_relaxed) == 3; }));
+        CHECK(wait_until([&] {
+            auto s = cli.snapshot("INIT");
+            return srv_msgs.load(std::memory_order_relaxed) == 3 &&
+                   s.ok() && s.value().next_outbound_seq >= 5;
+        }));
         const auto gen_before = cli.snapshot("INIT").value().generation;
         CHECK(cli.snapshot("INIT").value().next_outbound_seq >= 5);
 
@@ -485,7 +489,11 @@ void test_schedule_window_id_and_boundary_auto_reset() {
         // Send message in new Day 2 epoch (seq 2) and verify Acceptor delivers it cleanly!
         auto m2 = nf::message<"D">().set<11>("D2_0").set<55>("AAPL");
         CHECK(init_h.value().sender().send(m2).ok());
-        CHECK(wait_until([&] { return srv_msgs.load(std::memory_order_relaxed) == 4; }));
+        CHECK(wait_until([&] {
+            auto s = srv.snapshot("ACC");
+            return srv_msgs.load(std::memory_order_relaxed) == 4 &&
+                   s.ok() && s.value().next_inbound_seq == 3;
+        }));
         CHECK(srv.snapshot("ACC").value().next_inbound_seq == 3);
 
         cli.request_stop();
@@ -698,12 +706,17 @@ void test_admin_controls_and_gapfill() {
         std::thread cli2_thread([&] { (void)cli2.run(); });
         CHECK(wait_until([&] {
             auto s = cli2.snapshot("INIT");
-            return s.ok() && s.value().state == nf::SessionState::active;
+            return s.ok() && s.value().state == nf::SessionState::active &&
+                   s.value().next_outbound_seq == 26 &&
+                   s.value().next_inbound_seq == 16;
         }));
         CHECK(cli2.snapshot("INIT").value().next_outbound_seq == 26);
         CHECK(cli2.snapshot("INIT").value().next_inbound_seq == 16);
         CHECK(init_h2.value().sender().send(nf::message<"D">().set<11>("AFTER_ADJ")).ok());
-        CHECK(wait_until([&] { return srv2_msgs.load() == 1; }));
+        CHECK(wait_until([&] {
+            auto s = srv2.snapshot("ACC");
+            return srv2_msgs.load() == 1 && s.ok() && s.value().next_inbound_seq == 27;
+        }));
         CHECK(srv2.snapshot("ACC").value().next_inbound_seq == 27);
 
         cli2.request_stop();

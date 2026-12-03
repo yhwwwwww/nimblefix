@@ -628,6 +628,12 @@ Status EngineRuntime::Impl::open_driver(Peer& peer, SessionRole role) noexcept {
         callbacks.on_active = [this, peer_ptr = &peer](SessionContext& context) -> Status {
             if (peer_ptr->session) {
                 if (peer_ptr->session->removed.load(std::memory_order_acquire)) return Status::success();
+                if (peer_ptr->driver) {
+                    peer_ptr->session->next_inbound_seq.store(
+                        peer_ptr->driver->next_inbound_seq(), std::memory_order_relaxed);
+                    peer_ptr->session->next_outbound_seq.store(
+                        peer_ptr->driver->next_outbound_seq(), std::memory_order_relaxed);
+                }
                 peer_ptr->session->sender->set_active(true);
                 peer_ptr->session->state.store(SessionState::active, std::memory_order_release);
             }
